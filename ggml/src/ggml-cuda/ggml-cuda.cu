@@ -3509,10 +3509,13 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
     if (graph->instances.empty()) {
         if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
-            if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
-                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+            static const bool allow_pascal_graphs = ggml_cuda_env_flag("GGML_CUDA_GRAPHS_PASCAL");
+            if (!allow_pascal_graphs) {
+                if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+                }
+                graph->disable_due_to_gpu_arch = true;
             }
-            graph->disable_due_to_gpu_arch = true;
         }
     }
 
