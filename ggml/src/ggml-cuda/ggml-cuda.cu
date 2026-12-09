@@ -38,10 +38,14 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/mmvq-p100-body.cuh"
+#include "ggml-cuda/mmvq-f16.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
+#include "ggml-cuda/p60-mega.cuh"
+#include "ggml-cuda/p60-mega-x.cuh"
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
@@ -871,6 +875,7 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+    mmvq_q8_1_invalidate();
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -995,6 +1000,8 @@ static std::atomic<int> ggml_cuda_lock_counter;
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    q8_1_cache_free();
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -1494,7 +1501,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
 
     const size_t n_backends = comm_ctx->backends.size();
-    GGML_ASSERT(n_backends == 2);
+    GGML_ASSERT(n_backends >= 2);
     GGML_ASSERT(tensors[0] != nullptr);
 
     const int64_t   ne   = ggml_nelements(tensors[0]);
@@ -1583,7 +1590,7 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
 
     // Clear sticky CUDA error from the failed init.
     (void) cudaGetLastError();
-    GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
+    GGML_LOG_WARN("internal AllReduce init failed; "
                   "falling back to meta-backend butterfly\n");
     ggml_backend_cuda_comm_init_none(ret);
 }
@@ -1913,6 +1920,42 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
+// cuBLAS's COMPUTE_16F algorithms split into two accuracy families on GP100: ALGO1-3 accumulate each
+// output in one long fp16 chain, ALGO4-6 in blocks.  CUBLAS_GEMM_DEFAULT_TENSOR_OP picks a long chain
+// from ~256 rows up, which is both the less accurate and, at 512-1024 rows, the slower choice.
+// GGML_CUDA_CUBLAS_ALGO_PASCAL selects the algorithm by number; -1 keeps upstream's choice.
+// ALGO7 and above are not supported for COMPUTE_16F, so the range is capped at 6 here.
+//
+// On 2x P100, Qwen3.8-27B Q4_0, -sm tensor, 5 interleaved rounds in one build (the off arm reached
+// through GGML_CUDA_CUBLAS_ALGO_PASCAL=-1): pp512 242.92 -> 369.04 t/s, pp1024 306.73 -> 396.02,
+// pp2048 -0.8%, tg128 -0.1%.  On the 35B MoE at pp4096 all four numbers are within 0.6%.
+// Wikitext-2 over 20 chunks of 4096, -ub 2048: PPL 6.2785 with the default algo, 6.2658 with ALGO6,
+// and 6.2645 for the all-fp32 matmul reference (GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32) - so ALGO6 sits
+// 10x closer to fp32 than the default it replaces, in the same direction as that reference.
+// Any failure below retries with the default, so an unsupported algorithm costs nothing.
+static cublasGemmAlgo_t ggml_cuda_cublas_algo(const int cc, const cublasComputeType_t compute_type) {
+    static const cublasGemmAlgo_t algo = []() {
+        const char * env = getenv("GGML_CUDA_CUBLAS_ALGO_PASCAL");
+        const int v = env ? atoi(env) : 6;
+        switch (v) {
+            case 0: return CUBLAS_GEMM_ALGO0;
+            case 1: return CUBLAS_GEMM_ALGO1;
+            case 2: return CUBLAS_GEMM_ALGO2;
+            case 3: return CUBLAS_GEMM_ALGO3;
+            case 4: return CUBLAS_GEMM_ALGO4;
+            case 5: return CUBLAS_GEMM_ALGO5;
+            case 6: return CUBLAS_GEMM_ALGO6;
+            default: return CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+        }
+    }();
+
+    if (compute_type == CUBLAS_COMPUTE_16F && cc == GGML_CUDA_CC_PASCAL) {
+        return algo;
+    }
+
+    return CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+}
+
 template<ggml_type compute_type>
 static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     using traits = batched_mul_mat_traits<compute_type>;
@@ -2056,14 +2099,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
     } else if (ne12 == 1 && ne13 == 1) {
-        CUBLAS_CHECK(
-            cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+        const cublasGemmAlgo_t algo = ggml_cuda_cublas_algo(cc, cu_compute_type);
+        cublasStatus_t st = cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,
                     alpha, src0_ptr, cu_data_type_a, s01,
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ldc,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    algo);
+        if (st != CUBLAS_STATUS_SUCCESS && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP) {
+            st = cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    alpha, src0_ptr, cu_data_type_a, s01,
+                           src1_ptr, cu_data_type_b, s11,
+                    beta,   dst_ptr, cu_data_type,   ldc,
+                    cu_compute_type,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+        CUBLAS_CHECK(st);
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -2289,6 +2342,29 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
+    // A speculative verify batch sends the LM head down the cuBLAS path, whose F16 copy of the
+    // vocab matrix stays resident in the pool afterwards. Column chunks through MMVQ need no copy.
+    static const int64_t chunk_min_mib = getenv("GGML_CUDA_MMVQ_CHUNK_MIN_MIB") ? atoll(getenv("GGML_CUDA_MMVQ_CHUNK_MIN_MIB")) : -1;
+    if (chunk_min_mib >= 0 && ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmvq(src0->type, cc, MMVQ_MAX_BATCH_SIZE) &&
+            ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= 4*MMVQ_MAX_BATCH_SIZE &&
+            ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            ggml_nelements(src0)*2 >= chunk_min_mib*1024*1024) {
+        for (int64_t c = 0; c < ne11; c += MMVQ_MAX_BATCH_SIZE) {
+            const int64_t n = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ne11 - c);
+            ggml_tensor src1_c = *src1;
+            ggml_tensor dst_c  = *dst;
+            src1_c.ne[1] = n;
+            dst_c.ne[1]  = n;
+            src1_c.data  = (char *) src1->data + c*src1->nb[1];
+            dst_c.data   = (char *) dst->data  + c*dst->nb[1];
+            for (int i = 2; i < GGML_MAX_DIMS; ++i) {
+                src1_c.nb[i] = src1_c.nb[i-1]*src1_c.ne[i-1];
+                dst_c.nb[i]  = dst_c.nb[i-1]*dst_c.ne[i-1];
+            }
+            ggml_cuda_mul_mat_vec_q(ctx, src0, &src1_c, nullptr, &dst_c);
+        }
+        return false;
+    }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     return false;
 }
@@ -2304,7 +2380,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
-    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+    if (dst->ne[2] <= ggml_cuda_mmvq_mmid_cap()) {
         if (ggml_is_quantized(src0->type)) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
                 return false;
@@ -2359,7 +2435,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
+        if (!use_mmq_few && ne2 <= ggml_cuda_mmvq_mmid_cap()) {
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
@@ -2379,6 +2455,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+            if (ggml_cuda_p60_moe_gemm(ctx, src0, src1, ids, dst)) {
+                return false;
+            }
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
         }
@@ -2958,6 +3037,731 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     return true;
 }
 
+// ---- persistent single-token layer halves (p60-mega.cu), GGML_CUDA_P60_MEGA=1 ----
+// A half of a Qwen3.5/3.6 MoE layer starts at the RMS_NORM of its input and ends at the residual ADD. The matchers
+// identify every node in that range by op and weight name and fail on anything else, so other graphs (snapshot
+// state, other quant types, extra get_rows on the last layer, ...) keep the normal path.
+
+static bool p60_is_weight(const ggml_tensor * t, int il, const char * suffix) {
+    char buf[128];
+    snprintf(buf, sizeof(buf), "blk.%d.%s", il, suffix);
+    return t != nullptr && strcmp(t->name, buf) == 0;
+}
+
+static bool p60_is_node(const ggml_tensor * t, const char * base, int il) {
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s-%d", base, il);
+    return t != nullptr && strcmp(t->name, buf) == 0;
+}
+
+static const ggml_tensor * p60_view_root(const ggml_tensor * t) {
+    while (t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// the tensors computed in nodes [beg, end] are not graph outputs and not read by the next nodes, except keep
+static bool p60_range_private(const ggml_cgraph * g, int beg, int end, const ggml_tensor * keep) {
+    for (int k = beg; k <= end; k++) {
+        const ggml_tensor * t = g->nodes[k];
+        if (t != keep && (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+    }
+    // A delayed consumer anywhere in the graph prevents eliding its producer.
+    const int lim = g->n_nodes;
+    for (int k = end + 1; k < lim; k++) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const ggml_tensor * src = g->nodes[k]->src[j];
+            if (src == nullptr) {
+                continue;
+            }
+            const ggml_tensor * r = p60_view_root(src);
+            if (r == keep || p60_view_root(keep) == r) {
+                continue;
+            }
+            for (int m = beg; m <= end; m++) {
+                if (g->nodes[m] == r || g->nodes[m] == src) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool p60_f32_vec(const ggml_tensor * t, int64_t n) {
+    return t != nullptr && t->type == GGML_TYPE_F32 && ggml_nelements(t) == n && ggml_is_contiguous(t);
+}
+
+static bool p60_mat(const ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2 = 1) {
+    return t != nullptr && t->type == type && t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == 1 &&
+        ggml_is_contiguous(t) && ((uintptr_t) t->data) % 16 == 0;
+}
+
+// GGML_CUDA_P60_MEGA_DEBUG=1: log why a match attempt failed (first 40 failures)
+static int p60_mega_fail(int line, const ggml_tensor * t, const ggml_tensor * at = nullptr) {
+    static const bool dbg = getenv("GGML_CUDA_P60_MEGA_DEBUG") != nullptr;
+    static std::map<int, int> n;
+    if (dbg && t->ne[1] <= 6 && n[line]++ < 12) {
+        fprintf(stderr, "p60-mega: no match at line %d (%s %s) at %s %s src0 %s src1 %s\n", line, ggml_op_desc(t), t->name,
+            at ? ggml_op_desc(at) : "-", at ? at->name : "-", at && at->src[0] ? at->src[0]->name : "-", at && at->src[1] ? at->src[1]->name : "-");
+    }
+    return 0;
+}
+#define P60_MEGA_FAIL return p60_mega_fail(__LINE__, g->nodes[i], cur_t)
+
+// build_rs puts the layer name on a zero-offset VIEW of the gather in v0.8.0.
+// Follow only storage-preserving edges, and validate the row contract actually used by the kernel.
+static const ggml_tensor * p60_gdn_gather(const ggml_tensor * t, int64_t width) {
+    while (t && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE)) {
+        if (t->view_offs != 0 || !ggml_is_contiguous(t) || ggml_nelements(t) != width) {
+            return nullptr;
+        }
+        t = t->src[0];
+    }
+    if (!t || t->op != GGML_OP_GET_ROWS || !t->src[0] || !t->src[1] ||
+            !p60_f32_vec(t, width) || t->ne[0] != width ||
+            t->src[0]->type != GGML_TYPE_F32 || t->src[0]->ne[0] != width ||
+            t->src[0]->nb[0] != sizeof(float) || t->src[0]->nb[1] != width*sizeof(float) ||
+            t->src[0]->ne[2] != 1 || t->src[0]->ne[3] != 1 ||
+            t->src[1]->type != GGML_TYPE_I32 || ggml_nelements(t->src[1]) != 1 || !ggml_is_contiguous(t->src[1])) {
+        return nullptr;
+    }
+    return t;
+}
+
+int p60_try_mega_gdn(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i, bool dry) {
+    if (!ggml_cuda_info().devices[ctx->device].supports_cooperative_launch) {
+        return 0;
+    }
+    // On by default, as measured: -sm layer, 2x P100 at 160 W, interleaved rounds, same build with the
+    // switch off gives 96.90 +- 0.10 tg128 and with it on 119.09 +- 0.36 (+22.9%), prompt processing
+    // unchanged.  GGML_CUDA_P60_GDN_HALF=0 puts those layers back on the per-kernel path.
+    static const bool enable_gdn = getenv("GGML_CUDA_P60_GDN_HALF") == nullptr ||
+        atoi(getenv("GGML_CUDA_P60_GDN_HALF")) != 0;
+    if (!enable_gdn || ctx->curr_stream_no != 0) {
+        return 0;
+    }
+    const ggml_tensor * norm = g->nodes[i];
+    const ggml_tensor * cur_t = nullptr;
+    if (i + 2 >= g->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * nmul = g->nodes[i + 1];
+    if (nmul->op != GGML_OP_MUL || nmul->src[0] != norm || nmul->src[1] == nullptr) {
+        return 0;
+    }
+    int il = -1;
+    if (sscanf(nmul->src[1]->name, "blk.%d.attn_norm.weight", &il) != 1 || !p60_is_weight(nmul->src[1], il, "attn_norm.weight")) {
+        return 0;
+    }
+    int e = -1;
+    for (int k = i + 2; k < g->n_nodes && k < i + 120; k++) {
+        if (g->nodes[k]->op == GGML_OP_ADD && p60_is_node(g->nodes[k], "attn_residual", il)) {
+            e = k;
+            break;
+        }
+    }
+    if (e < 0) {
+        P60_MEGA_FAIL;
+    }
+    const ggml_tensor * conv_node = nullptr, * gdn_node = nullptr;
+    for (int k = i + 2; k < e; ++k) {
+        const auto * t = g->nodes[k];
+        if (t->op == GGML_OP_SSM_CONV) {
+            if (conv_node) P60_MEGA_FAIL;
+            conv_node = t;
+        } else if (t->op == GGML_OP_GATED_DELTA_NET) {
+            if (gdn_node) P60_MEGA_FAIL;
+            gdn_node = t;
+        }
+    }
+    if (!conv_node || !gdn_node || !conv_node->src[0] || !gdn_node->src[5]) P60_MEGA_FAIL;
+    const auto * ci_bound = conv_node->src[0];
+    const int64_t tokens = norm->src[0]->ne[1];
+    if (tokens < 1 || tokens > 6 || ci_bound->op != GGML_OP_CONCAT ||
+            !p60_is_node(ci_bound, "conv_input", il) || ci_bound->op_params[0] != 0 ||
+            ci_bound->type != GGML_TYPE_F32 || !ggml_is_contiguous(ci_bound) ||
+            ci_bound->ne[0] != tokens+3 || ci_bound->ne[1] != 8192 || ci_bound->ne[2] != 1 || ci_bound->ne[3] != 1 ||
+            !ci_bound->src[0] || !ci_bound->src[1] || ci_bound->src[0]->ne[0] != 3 ||
+            ci_bound->src[0]->ne[1] != 8192 || ci_bound->src[1]->ne[0] != tokens || ci_bound->src[1]->ne[1] != 8192) {
+        P60_MEGA_FAIL;
+    }
+    const ggml_tensor * cs_bound = p60_gdn_gather(ci_bound->src[0], 3*8192);
+    const ggml_tensor * ss_bound = p60_gdn_gather(gdn_node->src[5], 128*128*32);
+    if (!cs_bound || !ss_bound || cs_bound == ss_bound) P60_MEGA_FAIL;
+    // Scalar decay/beta and the Q/K/V geometry are hard-coded by the persistent kernel.
+    for (int k = 0; k < 6; ++k) {
+        const auto * t = gdn_node->src[k];
+        if (!t || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[3] != 1) P60_MEGA_FAIL;
+    }
+    for (int k = 0; k < 3; ++k) {
+        const auto * t = gdn_node->src[k];
+        // v carries H = 32 heads (the state's ne[2] pins it); q/k may keep their own head count.
+        const bool heads_ok = k == 2 ? t->ne[1] == 32 : (t->ne[1] == 16 || t->ne[1] == 32);
+        if (t->ne[0] != 128 || !heads_ok || t->ne[2] != tokens) P60_MEGA_FAIL;
+    }
+    for (int k = 3; k < 5; ++k) {
+        const auto * t = gdn_node->src[k];
+        if (t->ne[0] != 1 || t->ne[1] != 32 || t->ne[2] != tokens) P60_MEGA_FAIL;
+    }
+    const auto * state = gdn_node->src[5];
+    if (state->ne[0] != 128 || state->ne[1] != 128 || state->ne[2] != 32) P60_MEGA_FAIL;
+    ggml_cuda_p60_mega_gdn_args a = {};
+    const ggml_tensor * qkv = nullptr, * z = nullptr, * out = nullptr, * alpha = nullptr, * beta = nullptr;
+    const ggml_tensor * dt = nullptr, * ssa = nullptr, * conv = nullptr, * snorm = nullptr, * cs_get = nullptr, * ss_get = nullptr;
+    const ggml_tensor * cs_cpy = nullptr, * ss_cpy = nullptr, * gdn = nullptr;
+    const ggml_tensor * cs_snap[6];   // conv-state snapshot copies (n_rs_seq > 0): views of conv_input -> cache slots
+    int n_cs_snap = 0;
+    float eps_l2 = -1.0f, scale_l2 = -1.0f, eps_gn = -1.0f;
+    ggml_tensor * prerun[8];
+    int n_prerun = 0;
+    for (int k = i + 2; k < e; k++) {
+        ggml_tensor * t = g->nodes[k];
+        cur_t = t;
+        switch (t->op) {
+            case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_TRANSPOSE: case GGML_OP_PERMUTE: case GGML_OP_NONE:
+            case GGML_OP_CONCAT:
+                break;
+            case GGML_OP_MUL_MAT:
+                if      (p60_is_weight(t->src[0], il, "attn_qkv.weight"))  { qkv   = t->src[0]; if (t->src[1] != nmul) P60_MEGA_FAIL; }
+                else if (p60_is_weight(t->src[0], il, "attn_gate.weight")) { z     = t->src[0]; if (t->src[1] != nmul) P60_MEGA_FAIL; }
+                else if (p60_is_weight(t->src[0], il, "ssm_alpha.weight")) { alpha = t->src[0]; if (t->src[1] != nmul) P60_MEGA_FAIL; }
+                else if (p60_is_weight(t->src[0], il, "ssm_beta.weight"))  { beta  = t->src[0]; if (t->src[1] != nmul) P60_MEGA_FAIL; }
+                else if (p60_is_weight(t->src[0], il, "ssm_out.weight"))   { out   = t->src[0]; }
+                else P60_MEGA_FAIL;
+                break;
+            case GGML_OP_GET_ROWS:
+                if (ggml_nelements(t) == 0) {
+                    break;
+                }
+                if (t == cs_bound && !cs_get) {
+                    cs_get = t;
+                } else if (t == ss_bound && !ss_get) {
+                    ss_get = t;
+                } else {
+                    P60_MEGA_FAIL;
+                }
+                break;
+            case GGML_OP_CPY:
+                if (ggml_nelements(t) == 0) {
+                    break;
+                }
+                if (p60_is_node(t->src[0], "conv_state_last", il)) {
+                    cs_cpy = t;
+                } else if (t->src[0]->op == GGML_OP_VIEW && p60_is_node(t->src[0]->view_src, "conv_input", il) &&
+                        t->src[0]->ne[0] == 3 && t->src[0]->ne[1] == 8192 &&
+                        ggml_nelements(t) == 3*8192 && cs_cpy == nullptr) {
+                    // b12211: build_conv_state_store (#31660) no longer names this view, so the
+                    // no-rollback copy arrives unnamed and would otherwise be filed as a snapshot.
+                    // It is the last 3 columns of conv_input into one cell - the offset and the rest
+                    // of the contract are checked below. A rollback window is a 4-D view feeding
+                    // SET_ROWS, so it never reaches this CPY case.
+                    cs_cpy = t;
+                } else if (p60_is_node(t->src[0], "new_state", il)) {
+                    ss_cpy = t;
+                } else if (t->src[0]->op == GGML_OP_VIEW && p60_is_node(t->src[0]->view_src, "conv_input", il) && n_cs_snap < 6) {
+                    cs_snap[n_cs_snap++] = t;
+                } else if (t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src != nullptr &&
+                        t->src[0]->view_src->op == GGML_OP_GATED_DELTA_NET && ss_cpy == nullptr) {
+                    ss_cpy = t;
+                } else {
+                    P60_MEGA_FAIL;
+                }
+                break;
+            case GGML_OP_SCALE: {
+                float sc, bias;
+                memcpy(&sc, (const float *) t->op_params + 0, sizeof(float));
+                memcpy(&bias, (const float *) t->op_params + 1, sizeof(float));
+                if (t->src[0]->op == GGML_OP_RMS_NORM) {
+                    if (bias != 0.0f || (scale_l2 >= 0.0f && scale_l2 != sc)) P60_MEGA_FAIL;
+                    scale_l2 = sc;
+                } else if (t->view_src != nullptr && n_prerun < 8 && sc == 0.0f && bias == 0.0f &&
+                        (p60_view_root(t) == p60_view_root(cs_bound->src[0]) ||
+                         p60_view_root(t) == p60_view_root(ss_bound->src[0]))) {
+                    if (ggml_nelements(t) > 0) {
+                        prerun[n_prerun++] = t; // in-place clear of a cache row: run it as is, before the kernel
+                    }
+                } else {
+                    P60_MEGA_FAIL;
+                }
+                break;
+            }
+            case GGML_OP_FILL: {
+                float value;
+                memcpy(&value, (const float *) t->op_params + 0, sizeof(float));
+                if (value != 0.0f || t->view_src == nullptr || n_prerun >= 8 ||
+                        (p60_view_root(t) != p60_view_root(cs_bound->src[0]) &&
+                         p60_view_root(t) != p60_view_root(ss_bound->src[0]))) {
+                    P60_MEGA_FAIL;
+                }
+                if (ggml_nelements(t) > 0) {
+                    prerun[n_prerun++] = t; // in-place clear of a cache row: run it as is, before the kernel
+                }
+                break;
+            }
+            case GGML_OP_RMS_NORM: {
+                float eps;
+                memcpy(&eps, t->op_params, sizeof(float));
+                if (p60_is_node(t->src[0], "q_conv", il) || p60_is_node(t->src[0], "k_conv", il)) {
+                    if (eps_l2 >= 0.0f && eps_l2 != eps) P60_MEGA_FAIL;
+                    eps_l2 = eps;
+                } else if (p60_is_node(t->src[0], "attn_output", il)) {
+                    eps_gn = eps;
+                } else {
+                    P60_MEGA_FAIL;
+                }
+                break;
+            }
+            case GGML_OP_SSM_CONV:
+                conv = t->src[1];
+                break;
+            case GGML_OP_UNARY: {
+                const ggml_unary_op u = ggml_get_unary_op(t);
+                if (u != GGML_UNARY_OP_SILU && u != GGML_UNARY_OP_SOFTPLUS && u != GGML_UNARY_OP_SIGMOID) P60_MEGA_FAIL;
+                break;
+            }
+            case GGML_OP_ADD:
+                if (!p60_is_weight(t->src[1], il, "ssm_dt.bias")) P60_MEGA_FAIL;
+                dt = t->src[1];
+                break;
+            case GGML_OP_MUL:
+                if      (p60_is_weight(t->src[1], il, "ssm_a"))            ssa   = t->src[1];
+                else if (p60_is_weight(t->src[1], il, "ssm_norm.weight"))  snorm = t->src[1];
+                else if (t->src[1]->op != GGML_OP_UNARY)                   P60_MEGA_FAIL; // gated norm: norm * silu(z)
+                break;
+            case GGML_OP_GATED_DELTA_NET:
+                gdn = t;
+                break;
+            default:
+                P60_MEGA_FAIL;
+        }
+    }
+    const ggml_tensor * add = g->nodes[e];
+    if (!qkv || !z || !out || !alpha || !beta || !dt || !ssa || !conv || !snorm || !cs_get || !ss_get || !ss_cpy || !gdn ||
+            (cs_cpy == nullptr) == (n_cs_snap == 0) || eps_l2 < 0.0f || scale_l2 < 0.0f || eps_gn < 0.0f || add->src[1] != norm->src[0]) {
+        P60_MEGA_FAIL;
+    }
+    // one sequence of T <= 6 tokens; the gdn output holds T rows of attention values + K state snapshots
+    const int64_t T = gdn->src[0]->ne[2];
+    // The multi-token (speculative verify) persistent kernels are on: the illegal access they used to hit
+    // was the host-epoch barrier under graph replay, which 86 removed. GGML_CUDA_P60_MEGAT=0 turns them off.
+    static const bool megat = getenv("GGML_CUDA_P60_MEGAT") == nullptr || atoi(getenv("GGML_CUDA_P60_MEGAT")) != 0;
+    if (T > 1 && !megat) {
+        P60_MEGA_FAIL;
+    }
+    const int64_t K = (gdn->ne[1] - T) / 128;
+    int32_t op_k;
+    memcpy(&op_k, gdn->op_params, sizeof(op_k));
+    if (op_k != K) P60_MEGA_FAIL;
+    constexpr int64_t SSN = 128*128*32;
+    if (T < 1 || T > 6 || K < 1 || K > 6 || gdn->ne[1] != T + 128*K || norm->src[0]->ne[1] != T) {
+        P60_MEGA_FAIL;
+    }
+    int64_t cs_slot = 0, ss_slot = 0;
+    if (n_cs_snap > 0) {
+        // snapshot mode (n_rs_seq = K - 1 > 0): K conv-state copies, slot s <- conv_input[max(0, T - s) .. + 2], slots
+        // evenly spaced in the cache; one copy of the min(T, K) state snapshots that follow the T output rows
+        const ggml_tensor * ci = cs_snap[0]->src[0]->view_src;
+        if (n_cs_snap != K || K < 2 || ci->op != GGML_OP_CONCAT || ci->ne[0] != T + 3 || ci->ne[1] != 8192 || ci->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(ci)) {
+            P60_MEGA_FAIL;
+        }
+        const char * lo = (const char *) cs_snap[0]->data, * hi = lo;
+        for (int k = 1; k < n_cs_snap; k++) {
+            lo = std::min(lo, (const char *) cs_snap[k]->data);
+            hi = std::max(hi, (const char *) cs_snap[k]->data);
+        }
+        const int64_t step = (hi - lo) / (K - 1);
+        if (step <= 0 || (hi - lo) % (K - 1) != 0 || step % sizeof(float) != 0) {
+            P60_MEGA_FAIL;
+        }
+        int seen = 0;
+        for (int k = 0; k < n_cs_snap; k++) {
+            const ggml_tensor * c = cs_snap[k], * v = c->src[0];
+            const int64_t d = (const char *) c->data - lo, slot = d / step;
+            if (d % step != 0 || slot >= K || (seen & (1 << slot)) || v->ne[0] != 3 || v->ne[1] != 8192 || v->ne[2] != 1 || v->nb[1] != ci->nb[1] ||
+                    v->view_offs != std::max<int64_t>(0, T - slot) * sizeof(float) || ggml_nelements(c) != 3*8192 || !ggml_is_contiguous(c)) {
+                P60_MEGA_FAIL;
+            }
+            seen |= 1 << slot;
+        }
+        cs_slot = step / sizeof(float);
+        cs_cpy  = nullptr;
+        const ggml_tensor * sv = ss_cpy->src[0], * sd = ss_cpy->src[1];
+        if (sv->view_src != gdn || sv->ne[0] != SSN || sv->ne[1] != 1 || sv->ne[2] != std::min(T, K) || sv->nb[2] != SSN*sizeof(float) ||
+                sv->view_offs != (size_t) 4096*T*sizeof(float) || sd->ne[0] != SSN || sd->nb[2] % sizeof(float) != 0 ||
+                ss_cpy->type != GGML_TYPE_F32 || sd->nb[0] != sizeof(float)) {
+            P60_MEGA_FAIL;
+        }
+        ss_slot = sd->nb[2] / sizeof(float);
+    } else if (K != 1 || ggml_nelements(cs_cpy) != 3*8192 || ggml_nelements(ss_cpy) != SSN || !ggml_is_contiguous(cs_cpy) ||
+            !ggml_is_contiguous(ss_cpy) || cs_cpy->src[0]->view_offs != (size_t) T*sizeof(float) ||
+            (p60_view_root(ss_cpy->src[0]) != gdn ||
+             (T > 1 && ss_cpy->src[0]->view_offs != (size_t) 4096*T*sizeof(float)))) {
+        // no snapshots: the conv state after the T tokens, the recurrent state after the last one
+        P60_MEGA_FAIL;
+    }
+    if (gdn->src[0]->ne[3] != 1 || gdn->ne[0] != 4096 ||
+            !p60_mat(qkv, GGML_TYPE_Q8_0, 2048, 8192) || !p60_mat(z, GGML_TYPE_Q8_0, 2048, 4096) || !p60_mat(out, GGML_TYPE_Q8_0, 4096, 2048) ||
+            !p60_mat(alpha, GGML_TYPE_F32, 2048, 32) || !p60_mat(beta, GGML_TYPE_F32, 2048, 32) || !p60_mat(conv, GGML_TYPE_F32, 4, 8192) ||
+            !p60_f32_vec(dt, 32) || !p60_f32_vec(ssa, 32) || !p60_f32_vec(snorm, 128) || !p60_f32_vec(nmul->src[1], 2048) ||
+            !p60_f32_vec(norm->src[0], 2048*T) || !p60_f32_vec(add, 2048*T) ||
+            cs_get->src[0]->nb[1] != 3*8192*sizeof(float) || ss_get->src[0]->nb[1] != SSN*sizeof(float) ||
+            cs_get->src[1]->type != GGML_TYPE_I32 || ss_get->src[1]->type != GGML_TYPE_I32 ||
+            !p60_range_private(g, i, e, add)) {
+        P60_MEGA_FAIL;
+    }
+    if (p60_view_root(ss_cpy->src[1]) != p60_view_root(ss_get->src[0])) P60_MEGA_FAIL;
+    if (cs_cpy && p60_view_root(cs_cpy->src[1]) != p60_view_root(cs_get->src[0])) P60_MEGA_FAIL;
+    for (int k = 0; k < n_cs_snap; ++k) {
+        if (cs_snap[k]->type != GGML_TYPE_F32 || cs_snap[k]->src[0]->view_src != ci_bound ||
+                p60_view_root(cs_snap[k]->src[1]) != p60_view_root(cs_get->src[0])) P60_MEGA_FAIL;
+    }
+    if (dry) {
+        return e - i;
+    }
+    static const bool trace = getenv("GGML_CUDA_P60_MEGA_DEBUG") != nullptr;
+    if (trace) fprintf(stderr, "p60-gdn-match device=%d layer=%d T=%lld K=%lld\n", ctx->device, il, (long long) T, (long long) K);
+    memcpy(&a.eps_norm, norm->op_params, sizeof(float));
+    a.x_in = (const float *) norm->src[0]->data;  a.x_out = (float *) add->data; a.il = il;
+    a.attn_norm = (const float *) nmul->src[1]->data;
+    a.qkv = (const char *) qkv->data; a.z = (const char *) z->data; a.out = (const char *) out->data;
+    a.alpha = (const float *) alpha->data; a.beta = (const float *) beta->data;
+    a.dt = (const float *) dt->data; a.a = (const float *) ssa->data; a.conv = (const float *) conv->data; a.snorm = (const float *) snorm->data;
+    a.eps_l2 = eps_l2; a.scale_l2 = scale_l2; a.eps_gn = eps_gn;
+    a.cs_base = (const float *) cs_get->src[0]->data; a.cs_ids = (const int32_t *) cs_get->src[1]->data; a.cs_row = cs_get->src[0]->nb[1] / sizeof(float);
+    a.cs_out = cs_cpy ? (float *) cs_cpy->data : (float *) std::min_element(cs_snap, cs_snap + n_cs_snap,
+        [](const ggml_tensor * x, const ggml_tensor * y) { return (const char *) x->data < (const char *) y->data; })[0]->data;
+    a.ss_base = (const float *) ss_get->src[0]->data; a.ss_ids = (const int32_t *) ss_get->src[1]->data; a.ss_row = ss_get->src[0]->nb[1] / sizeof(float);
+    a.ss_out = (float *) ss_cpy->data;
+    for (int k = 0; k < n_prerun; k++) {
+        ggml_cuda_compute_forward(*ctx, prerun[k]);
+    }
+    if (cs_cpy && T == 1 && !ggml_cuda_p60_invar()) {
+        ggml_cuda_p60_mega_gdn(*ctx, a);
+    } else {
+        ggml_cuda_p60_mega_gdn_t(*ctx, a, (int) T, (int) K, cs_slot, ss_slot);
+    }
+    return e - i;
+}
+
+// f32 copy of a small bf16 weight (the MTP head's router and shared-expert gate), made once per device; bf16 -> f32 is exact
+static const float * p60_f32_weight(ggml_backend_cuda_context * ctx, const ggml_tensor * t) {
+    if (t->type == GGML_TYPE_F32) {
+        return (const float *) t->data;
+    }
+    static std::mutex mtx;
+    static std::map<std::pair<int, const void *>, float *> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    float *& p = cache[{ ctx->device, t->data }];
+    if (p == nullptr) {
+        CUDA_CHECK(cudaMalloc(&p, ggml_nelements(t) * sizeof(float)));
+        ggml_get_to_fp32_cuda(t->type)(t->data, p, ggml_nelements(t), ctx->stream());
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return p;
+}
+
+// f32, or bf16 (converted once, see p60_f32_weight)
+static bool p60_mat_f32ish(const ggml_tensor * t, int64_t ne0, int64_t ne1) {
+    return t != nullptr && (p60_mat(t, GGML_TYPE_F32, ne0, ne1) || p60_mat(t, GGML_TYPE_BF16, ne0, ne1));
+}
+
+int p60_try_mega_moe(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i, bool dry, bool exact) {
+    if (!ggml_cuda_info().devices[ctx->device].supports_cooperative_launch) {
+        return 0;
+    }
+    const ggml_tensor * norm = g->nodes[i];
+    const ggml_tensor * cur_t = nullptr;
+    if (i + 2 >= g->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * nmul = g->nodes[i + 1];
+    if (nmul->op != GGML_OP_MUL || nmul->src[0] != norm || nmul->src[1] == nullptr) {
+        return 0;
+    }
+    int il = -1;
+    if (sscanf(nmul->src[1]->name, "blk.%d.post_attention_norm.weight", &il) != 1 || !p60_is_weight(nmul->src[1], il, "post_attention_norm.weight")) {
+        return 0;
+    }
+    int e = -1;
+    for (int k = i + 2; k < g->n_nodes && k < i + 100; k++) {
+        const ggml_tensor * t = g->nodes[k];
+        if (t->op == GGML_OP_ADD && t->src[1] == norm->src[0] && (p60_is_node(t, "l_out", il) || p60_is_node(t, "mtp_post_ffn", il))) {
+            e = k;
+            break;
+        }
+    }
+    if (e < 0) {
+        P60_MEGA_FAIL;
+    }
+    const ggml_tensor * router = nullptr, * sgate = nullptr, * gate = nullptr, * up = nullptr, * down = nullptr;
+    const ggml_tensor * sg = nullptr, * su = nullptr, * sd = nullptr, * ids = nullptr;
+    int n_softmax = 0, n_div = 0;
+    float clamp_min = -INFINITY;
+    const int64_t T = norm->src[0]->ne[1];
+    // The multi-token (speculative verify) persistent kernels are on: the illegal access they used to hit
+    // was the host-epoch barrier under graph replay, which 86 removed. GGML_CUDA_P60_MEGAT=0 turns them off.
+    static const bool megat = getenv("GGML_CUDA_P60_MEGAT") == nullptr || atoi(getenv("GGML_CUDA_P60_MEGAT")) != 0;
+    if (T > 1 && !megat) {
+        P60_MEGA_FAIL;
+    }
+    for (int k = i + 2; k < e; k++) {
+        const ggml_tensor * t = g->nodes[k];
+        cur_t = t;
+        switch (t->op) {
+            case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_TRANSPOSE: case GGML_OP_PERMUTE: case GGML_OP_NONE:
+            case GGML_OP_ARGSORT: case GGML_OP_GET_ROWS: case GGML_OP_SUM_ROWS: case GGML_OP_GLU:
+            case GGML_OP_ADD: case GGML_OP_MUL:
+                break;
+            case GGML_OP_CLAMP:
+                clamp_min = ggml_get_op_params_f32(t, 0);
+                break;
+            case GGML_OP_DIV:
+                n_div++;
+                break;
+            case GGML_OP_SOFT_MAX: {
+                float scale, max_bias;
+                memcpy(&scale, (const float *) t->op_params + 0, sizeof(float));
+                memcpy(&max_bias, (const float *) t->op_params + 1, sizeof(float));
+                if (t->src[1] != nullptr || scale != 1.0f || max_bias != 0.0f) P60_MEGA_FAIL;
+                n_softmax++;
+                break;
+            }
+            case GGML_OP_UNARY:
+                if (ggml_get_unary_op(t) != GGML_UNARY_OP_SIGMOID) P60_MEGA_FAIL;
+                break;
+            case GGML_OP_MUL_MAT:
+                if      (p60_is_weight(t->src[0], il, "ffn_gate_inp.weight"))       router = t->src[0];
+                else if (p60_is_weight(t->src[0], il, "ffn_gate_inp_shexp.weight")) sgate  = t->src[0];
+                else if (p60_is_weight(t->src[0], il, "ffn_gate_shexp.weight"))     sg     = t->src[0];
+                else if (p60_is_weight(t->src[0], il, "ffn_up_shexp.weight"))       su     = t->src[0];
+                else if (p60_is_weight(t->src[0], il, "ffn_down_shexp.weight"))     sd     = t->src[0];
+                else P60_MEGA_FAIL;
+                break;
+            case GGML_OP_MUL_MAT_ID:
+                if      (p60_is_weight(t->src[0], il, "ffn_gate_exps.weight")) gate = t->src[0];
+                else if (p60_is_weight(t->src[0], il, "ffn_up_exps.weight"))   up   = t->src[0];
+                else if (p60_is_weight(t->src[0], il, "ffn_down_exps.weight")) down = t->src[0];
+                else P60_MEGA_FAIL;
+                ids = t->src[2];
+                if (t->src[1]->ne[2] != T) P60_MEGA_FAIL;
+                break;
+            default:
+                P60_MEGA_FAIL;
+        }
+    }
+    const ggml_tensor * add = g->nodes[e];
+    if (!router || !sgate || !gate || !up || !down || !sg || !su || !sd || !ids || n_softmax != 1 || n_div != 1 ||
+            T < 1 || T > 6 || ids->ne[0] != 8 || ids->ne[1] != T ||
+            !p60_mat_f32ish(router, 2048, 256) || !p60_mat_f32ish(sgate, 2048, 1) ||
+            // gate / up q4_K (q5_K in some layers), down q5_K (q6_K); q5_K gate / up only with q6_K down
+            !gate || !up || gate->type != up->type || (gate->type == GGML_TYPE_Q5_K && down->type != GGML_TYPE_Q6_K) ||
+            !(p60_mat(gate, GGML_TYPE_Q4_K, 2048, 512, 256) || p60_mat(gate, GGML_TYPE_Q5_K, 2048, 512, 256)) ||
+            !(p60_mat(up, GGML_TYPE_Q4_K, 2048, 512, 256) || p60_mat(up, GGML_TYPE_Q5_K, 2048, 512, 256)) ||
+            !(p60_mat(down, GGML_TYPE_Q5_K, 512, 2048, 256) || p60_mat(down, GGML_TYPE_Q6_K, 512, 2048, 256)) ||
+            !p60_mat(sg, GGML_TYPE_Q8_0, 2048, 512) || !p60_mat(su, GGML_TYPE_Q8_0, 2048, 512) || !p60_mat(sd, GGML_TYPE_Q8_0, 512, 2048) ||
+            !p60_f32_vec(nmul->src[1], 2048) || !p60_f32_vec(norm->src[0], 2048*T) || !p60_f32_vec(add, 2048*T) ||
+            !p60_range_private(g, i, e, add)) {
+        P60_MEGA_FAIL;
+    }
+    if (exact && (router->type != GGML_TYPE_F32 || sgate->type != GGML_TYPE_F32 || !ggml_is_contiguous(router) ||
+            !ggml_is_contiguous(sgate) || ((uintptr_t) router->data) % 16 != 0 || ((uintptr_t) sgate->data) % 16 != 0)) {
+        P60_MEGA_FAIL;
+    }
+    if (dry) {
+        return e - i;
+    }
+    ggml_cuda_p60_mega_moe_args a = {};
+    a.x_in = (const float *) norm->src[0]->data; a.x_out = (float *) add->data;
+    a.norm = (const float *) nmul->src[1]->data;
+    memcpy(&a.eps, norm->op_params, sizeof(float));
+    a.router = p60_f32_weight(ctx, router); a.sgate = p60_f32_weight(ctx, sgate);
+    a.gate = (const char *) gate->data; a.up = (const char *) up->data; a.down = (const char *) down->data;
+    a.sg = (const char *) sg->data; a.su = (const char *) su->data; a.sd = (const char *) sd->data;
+    a.gate_type = gate->type; a.down_type = down->type;
+    a.clamp = clamp_min;
+    a.il = il;
+    if (exact) {
+        a.router = (const float *) router->data; a.sgate = (const float *) sgate->data;
+        ggml_cuda_p60_mega_moe_x(*ctx, a, (int) T);
+    } else if (T == 1 && gate->type == GGML_TYPE_Q4_K && down->type == GGML_TYPE_Q5_K && !ggml_cuda_p60_invar()) {
+        ggml_cuda_p60_mega_moe(*ctx, a);
+    } else {
+        ggml_cuda_p60_mega_moe_t(*ctx, a, (int) T);
+    }
+    return e - i;
+}
+
+
+// full-attention half: attn_norm ... attn_residual, 1..6 tokens (p60-fa.cu)
+int p60_try_mega_attn(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i, bool dry) {
+    if (!ggml_cuda_info().devices[ctx->device].supports_cooperative_launch) {
+        return 0;
+    }
+    const ggml_tensor * norm = g->nodes[i];
+    const ggml_tensor * cur_t = nullptr;
+    if (i + 2 >= g->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * nmul = g->nodes[i + 1];
+    if (nmul->op != GGML_OP_MUL || nmul->src[0] != norm || nmul->src[1] == nullptr) {
+        return 0;
+    }
+    int il = -1;
+    if (sscanf(nmul->src[1]->name, "blk.%d.attn_norm.weight", &il) != 1 || !p60_is_weight(nmul->src[1], il, "attn_norm.weight")) {
+        return 0;
+    }
+    int e = -1;
+    for (int k = i + 2; k < g->n_nodes && k < i + 60; k++) {
+        if (g->nodes[k]->op == GGML_OP_ADD && (p60_is_node(g->nodes[k], "attn_residual", il) || p60_is_node(g->nodes[k], "mtp_attn_residual", il))) {
+            e = k;
+            break;
+        }
+    }
+    if (e < 0) {
+        return 0;
+    }
+    const ggml_tensor * qmm = nullptr, * kmm = nullptr, * vmm = nullptr, * omm = nullptr, * qn = nullptr, * kn = nullptr;
+    const ggml_tensor * qrope = nullptr, * krope = nullptr, * ksr = nullptr, * vsr = nullptr, * fa = nullptr, * gmul = nullptr;
+    float eps_q = -1.0f, eps_k = -1.0f;
+    for (int k = i + 2; k < e; k++) {
+        const ggml_tensor * t = g->nodes[k];
+        cur_t = t;
+        switch (t->op) {
+            case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_TRANSPOSE: case GGML_OP_PERMUTE: case GGML_OP_NONE:
+            case GGML_OP_CONT:
+                break;
+            case GGML_OP_MUL_MAT:
+                if      (p60_is_weight(t->src[0], il, "attn_q.weight"))      { qmm = t; if (t->src[1] != nmul) P60_MEGA_FAIL; }
+                else if (p60_is_weight(t->src[0], il, "attn_k.weight"))      { kmm = t; if (t->src[1] != nmul) P60_MEGA_FAIL; }
+                else if (p60_is_weight(t->src[0], il, "attn_v.weight"))      { vmm = t; if (t->src[1] != nmul) P60_MEGA_FAIL; }
+                else if (p60_is_weight(t->src[0], il, "attn_output.weight")) { omm = t; }
+                else P60_MEGA_FAIL;
+                break;
+            case GGML_OP_RMS_NORM: {
+                // q / k head norms; identified by the MUL that follows
+                if (k + 1 >= e || g->nodes[k + 1]->op != GGML_OP_MUL || g->nodes[k + 1]->src[0] != t) P60_MEGA_FAIL;
+                float eps;
+                memcpy(&eps, t->op_params, sizeof(float));
+                const ggml_tensor * w = g->nodes[k + 1]->src[1];
+                if      (p60_is_weight(w, il, "attn_q_norm.weight")) eps_q = eps;
+                else if (p60_is_weight(w, il, "attn_k_norm.weight")) eps_k = eps;
+                else P60_MEGA_FAIL;
+                break;
+            }
+            case GGML_OP_MUL:
+                if      (p60_is_weight(t->src[1], il, "attn_q_norm.weight")) qn = t;
+                else if (p60_is_weight(t->src[1], il, "attn_k_norm.weight")) kn = t;
+                else if (t->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(t->src[1]) == GGML_UNARY_OP_SIGMOID) gmul = t;
+                else P60_MEGA_FAIL;
+                break;
+            case GGML_OP_ROPE:
+                if      (qn && t->src[0] == qn) qrope = t;
+                else if (kn && t->src[0] == kn) krope = t;
+                else P60_MEGA_FAIL;
+                break;
+            case GGML_OP_SET_ROWS:
+                if      (krope && p60_view_root(t->src[0]) == krope) ksr = t;
+                else if (vmm && p60_view_root(t->src[0]) == vmm)     vsr = t;
+                else P60_MEGA_FAIL;
+                break;
+            case GGML_OP_FLASH_ATTN_EXT:
+                fa = t;
+                break;
+            case GGML_OP_UNARY:
+                if (ggml_get_unary_op(t) != GGML_UNARY_OP_SIGMOID) P60_MEGA_FAIL;
+                break;
+            default:
+                P60_MEGA_FAIL;
+        }
+    }
+    const ggml_tensor * add = g->nodes[e];
+    const int64_t T = norm->src[0]->ne[1];
+    // The multi-token (speculative verify) persistent kernels are on: the illegal access they used to hit
+    // was the host-epoch barrier under graph replay, which 86 removed. GGML_CUDA_P60_MEGAT=0 turns them off.
+    static const bool megat = getenv("GGML_CUDA_P60_MEGAT") == nullptr || atoi(getenv("GGML_CUDA_P60_MEGAT")) != 0;
+    if (T > 1 && !megat) {
+        P60_MEGA_FAIL;
+    }
+    if (!qmm || !kmm || !vmm || !omm || !qn || !kn || !qrope || !krope || !ksr || !vsr || !fa || !gmul || eps_q < 0.0f || eps_k < 0.0f ||
+            T < 1 || T > 6 || add->src[1] != norm->src[0] || add->src[0] != omm || omm->src[1] != gmul) {
+        P60_MEGA_FAIL;
+    }
+    // rope: the same parameters for q and k, M-RoPE without offsets, frequency factors or YaRN extrapolation
+    const int32_t * rp = (const int32_t *) qrope->op_params;
+    float ext_factor;
+    memcpy(&ext_factor, rp + 7, sizeof(float));
+    const int mode = rp[2];
+    if (memcmp(qrope->op_params, krope->op_params, 16 * sizeof(int32_t)) != 0 || (mode != GGML_ROPE_TYPE_IMROPE && mode != GGML_ROPE_TYPE_MROPE) ||
+            rp[15] != 0 || ext_factor != 0.0f || qrope->src[2] != nullptr || krope->src[2] != nullptr || qrope->src[1] != krope->src[1] ||
+            qrope->src[1]->type != GGML_TYPE_I32 || ggml_nelements(qrope->src[1]) != 4*T || rp[1] <= 0 || rp[1] > 256 || rp[1] % 2 != 0 ||
+            qrope->ne[0] != 256 || qrope->ne[1] != 16 || qrope->ne[2] != T || krope->ne[0] != 256 || krope->ne[1] != 2 || krope->ne[2] != T ||
+            !ggml_is_contiguous(qrope) || !ggml_is_contiguous(krope)) {
+        P60_MEGA_FAIL;
+    }
+    // cache writes: f16 rows of 2 x 256, one i64 index per token
+    const ggml_tensor * kc = ksr->src[2] ? ksr->src[2] : p60_view_root(ksr), * vc = vsr->src[2] ? vsr->src[2] : p60_view_root(vsr);
+    if (ksr->type != GGML_TYPE_F16 || vsr->type != GGML_TYPE_F16 || ksr->ne[0] != 512 || vsr->ne[0] != 512 ||
+            ksr->src[1]->type != GGML_TYPE_I64 || vsr->src[1]->type != GGML_TYPE_I64 || ggml_nelements(ksr->src[1]) != T ||
+            ggml_nelements(vsr->src[1]) != T || !ggml_is_contiguous(ksr->src[1]) || !ggml_is_contiguous(vsr->src[1]) ||
+            ksr->src[0]->ne[0] != 512 || ksr->src[0]->ne[1] != T || vsr->src[0]->ne[0] != 512 || vsr->src[0]->ne[1] != T ||
+            ksr->nb[0] != 2 || vsr->nb[0] != 2 || ksr->nb[1] % 16 != 0 || vsr->nb[1] % 16 != 0) {
+        P60_MEGA_FAIL;
+    }
+    // flash attention over the same cache rows: K / V views [256, n_kv, 2], position stride = cache row
+    const ggml_tensor * Qf = fa->src[0], * Kf = fa->src[1], * Vf = fa->src[2], * mask = fa->src[3];
+    float scale, max_bias, softcap;
+    memcpy(&scale,    (const float *) fa->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) fa->op_params + 1, sizeof(float));
+    memcpy(&softcap,  (const float *) fa->op_params + 2, sizeof(float));
+    if (p60_view_root(Qf) != qrope || Kf->type != GGML_TYPE_F16 || Vf->type != GGML_TYPE_F16 || mask == nullptr || mask->type != GGML_TYPE_F16 ||
+            fa->src[4] != nullptr || max_bias != 0.0f || softcap != 0.0f ||
+            Kf->data < ksr->data || Vf->data < vsr->data || p60_view_root(Kf) != p60_view_root(ksr) || p60_view_root(Vf) != p60_view_root(vsr) ||
+            Kf->ne[0] != 256 || Kf->ne[2] != 2 || Vf->ne[0] != 256 || Vf->ne[2] != 2 || Kf->ne[1] != Vf->ne[1] ||
+            Kf->nb[1] != ksr->nb[1] || Vf->nb[1] != vsr->nb[1] || Kf->nb[2] != 512 || Vf->nb[2] != 512 ||
+            mask->ne[0] < Kf->ne[1] || mask->ne[1] < T || mask->nb[0] != 2 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            ((uintptr_t) Kf->data) % 16 != 0 || ((uintptr_t) Vf->data) % 16 != 0 || p60_view_root(gmul->src[0]) != fa) {
+        P60_MEGA_FAIL;
+    }
+    GGML_UNUSED(kc); GGML_UNUSED(vc);
+    if (!p60_mat(qmm->src[0], GGML_TYPE_Q8_0, 2048, 8192) || !p60_mat(kmm->src[0], GGML_TYPE_Q8_0, 2048, 512) ||
+            !p60_mat(vmm->src[0], GGML_TYPE_Q8_0, 2048, 512) || !p60_mat(omm->src[0], GGML_TYPE_Q8_0, 4096, 2048) ||
+            !p60_f32_vec(nmul->src[1], 2048) || !p60_f32_vec(qn->src[1], 256) || !p60_f32_vec(kn->src[1], 256) ||
+            !p60_f32_vec(norm->src[0], 2048*T) || !p60_f32_vec(add, 2048*T) || !p60_range_private(g, i, e, add)) {
+        P60_MEGA_FAIL;
+    }
+    if (dry) {
+        return e - i;
+    }
+    ggml_cuda_p60_mega_attn_args a = {};
+    a.x_in = (const float *) norm->src[0]->data; a.x_out = (float *) add->data;
+    a.attn_norm = (const float *) nmul->src[1]->data;
+    memcpy(&a.eps_norm, norm->op_params, sizeof(float));
+    a.wq = (const char *) qmm->src[0]->data; a.wk = (const char *) kmm->src[0]->data;
+    a.wv = (const char *) vmm->src[0]->data; a.wo = (const char *) omm->src[0]->data;
+    a.q_norm = (const float *) qn->src[1]->data; a.k_norm = (const float *) kn->src[1]->data;
+    a.eps_q = eps_q; a.eps_k = eps_k;
+    a.pos = (const int32_t *) qrope->src[1]->data;
+    a.n_dims = rp[1];
+    memcpy(a.sections, rp + 11, 4 * sizeof(int32_t));
+    a.imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    memcpy(&a.freq_base,   rp + 5, sizeof(float));
+    memcpy(&a.freq_scale,  rp + 6, sizeof(float));
+    memcpy(&a.attn_factor, rp + 8, sizeof(float));
+    a.k_cache = (half *) ksr->data; a.k_row = ksr->nb[1] / 2; a.k_idx = (const int64_t *) ksr->src[1]->data;
+    a.v_cache = (half *) vsr->data; a.v_row = vsr->nb[1] / 2; a.v_idx = (const int64_t *) vsr->src[1]->data;
+    a.k_attn = (const half *) Kf->data; a.v_attn = (const half *) Vf->data;
+    a.n_kv = (int) Kf->ne[1];
+    a.mask = (const half *) mask->data; a.mask_row = mask->nb[1] / 2;
+    a.scale = scale;
+    ggml_cuda_p60_mega_attn(*ctx, a, (int) T);
+    return e - i;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 // backend
@@ -3139,6 +3943,13 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
+    // Patch 90: checked before the uid fast path; the adopted q8_1 buffer can move without any
+    // node property changing, and a captured graph would replay against the freed pointer.
+    if (ggml_cuda_mmvq_p100_body_enabled() && graph->mmvq_q8_1_epoch != cuda_ctx->mmvq_q8_1_epoch) {
+        graph->mmvq_q8_1_epoch = cuda_ctx->mmvq_q8_1_epoch;
+        return true;
+    }
+
     if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
@@ -3287,6 +4098,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
 
     ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+    // Only defer node execution when concurrent streams are not in use: reordering across streams
+    // is unsafe.  The record is cleared per graph computation.
+    const bool                   allow_defer = stream_ctx.concurrent_events.empty();
+    cuda_ctx->gdn_gather_reset_graph();
+    if (ggml_cuda_mmvq_p100_body_enabled()) {
+        cuda_ctx->mmvq_q8_1_invalidate();
+    }
+    ggml_cuda_mmvq_f16_invalidate(*cuda_ctx);
     bool                         is_concurrent_event_active = false;
     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
     bool                         should_launch_concurrent_events = false;
@@ -3436,7 +4255,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i, allow_defer);
+
+                if (nodes_to_skip == GGML_CUDA_FUSE_DEFERRED) {
+                    // This node is executed folded into a later node (or has been already)
+                    continue;
+                }
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -3513,8 +4337,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
+    // P60 dump/timing modes explicitly synchronize and read device memory. Keep those diagnostics
+    // outside capture; normal persistent kernels now use per-launch cooperative-grid barriers.
+    static const bool p60_debug = getenv("GGML_CUDA_P60_MEGAT_DUMP") != nullptr ||
+        getenv("GGML_CUDA_P60_MEGAX_DUMP") != nullptr || getenv("GGML_CUDA_P60_MEGAX_TIME") != nullptr;
+    graph->disable_due_to_p60_debug = p60_debug;
+
     if (graph->instances.empty()) {
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+        // Upstream gates graphs at Volta on a 2024 regression measured on a P40, which is sm_61 - sm_60
+        // was never in that measurement.  Measured on 2x P100, one build, 5 interleaved rounds at
+        // -p 4096 -n 128: MoE -sm tensor decode +12.5% (78.33 vs 69.65 t/s), its prefill flat
+        // (-0.15%), dense -sm tensor decode -0.9%, MoE -sm layer decode -3.5%.  Wikitext-2 PPL is the
+        // same to 4 decimals either way, so this is launch overhead only.  Escape hatch:
+        // GGML_CUDA_DISABLE_GRAPHS=1, upstream's own, no rebuild needed.
+        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_PASCAL) {
             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
             }
@@ -3530,6 +4366,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    cuda_ctx->p60_exact = false;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->op_params[15] == GGML_CUDA_P60_EXACT_TAG) {
+            cuda_ctx->p60_exact = true;
+            break;
+        }
+    }
+
+    // The q8_1 activation cache keys on a tensor pointer, which a later graph may
+    // reuse for a different tensor, so it must not outlive the graph that filled it
+    cuda_ctx->q8_1_cache_clear();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

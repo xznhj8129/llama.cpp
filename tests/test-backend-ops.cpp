@@ -7164,6 +7164,196 @@ struct test_mul_mat_id_w4a4 : public test_mul_mat_id {
     }
 };
 
+// residual ADD(s) -> RMS_NORM -> MUL: on sm_60 with GGML_CUDA_P60_MMVQ=1 these fuse into one kernel that stores the
+// sum and the normalized output (and, for 2+ tokens, the mmvq-p60 activation layout read by the matmul)
+struct test_p60_add_norm : public test_case {
+    const int nadd;
+    const int64_t n_tokens;
+    const bool matmul;
+
+    std::string vars() override {
+        return VARS_TO_STR3(nadd, n_tokens, matmul);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "P60_ADD_NORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_p60_add_norm(int nadd = 1, int64_t n_tokens = 1, bool matmul = false)
+        : nadd(nadd), n_tokens(n_tokens), matmul(matmul) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t k = 2048;
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(b, "b");
+        ggml_tensor * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(c, "c");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * sum = ggml_add(ctx, a, b);
+        if (nadd == 2) {
+            sum = ggml_add(ctx, sum, c);
+        }
+        ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, sum, 1e-6f), w);
+        ggml_tensor * out;
+        if (matmul) {
+            ggml_tensor * as = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, k, 512, 16);
+            ggml_set_name(as, "as");
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 16, n_tokens);
+            ggml_set_name(ids, "ids");
+            ids = ggml_view_2d(ctx, ids, 4, n_tokens, ids->nb[1], 0);
+            out = ggml_mul_mat_id(ctx, as, ggml_reshape_3d(ctx, normed, k, 1, n_tokens), ids);
+        } else {
+            out = ggml_add(ctx, normed, sum); // checks both stored outputs
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 16);
+    }
+};
+
+// SWIGLU feeding a matmul (ffn_down): on sm_60 with GGML_CUDA_P60_MMVQ=1 the fused swiglu fills the mmvq-p60
+// activation cache with one row per expert slot, and the matmul reads it from there
+struct test_p60_glu_matmul : public test_case {
+    const ggml_type type_a;
+    const int64_t n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR2(type_a, n_tokens);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "P60_GLU_MATMUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_p60_glu_matmul(ggml_type type_a = GGML_TYPE_Q5_K, int64_t n_tokens = 1)
+        : type_a(type_a), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // gate and up come from MUL_MAT_ID like the routed experts' (the fusion is limited to that case)
+        const int64_t k_in = 64, k = 512, m = 2048, n_mats = 16, n_used = 4;
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_in, 1, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * wg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_in, k, n_mats);
+        ggml_set_name(wg, "wg");
+        ggml_tensor * wu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_in, k, n_mats);
+        ggml_set_name(wu, "wu");
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n_tokens);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, n_used, n_tokens, ids->nb[1], 0);
+
+        // up before gate, like llama-graph's build_moe_ffn (so the stock gate+up+glu fusion does not take it)
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, wu, x, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, wg, x, ids);
+        ggml_tensor * out  = ggml_mul_mat_id(ctx, as, ggml_swiglu_split(ctx, gate, up), ids);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 16);
+    }
+};
+
+// RMS_NORM * weight feeding a matmul: on sm_60 with GGML_CUDA_P60_MMVQ=1 the fused norm also fills the
+// mmvq-p60 activation cache, and the matmul reads it from there (MUL_MAT_ID through a reshape view)
+struct test_p60_norm_matmul : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n_tokens;
+    const bool use_id;
+    const bool skip;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n_tokens, use_id, skip);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "P60_NORM_MATMUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_p60_norm_matmul(ggml_type type_a = GGML_TYPE_Q4_K, int64_t m = 512, int64_t n_tokens = 1, bool use_id = false, bool skip = false)
+        : type_a(type_a), m(m), n_tokens(n_tokens), use_id(use_id), skip(skip) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t k = 2048;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_set_name(w, "w");
+        ggml_tensor * a = use_id ? ggml_new_tensor_3d(ctx, type_a, k, m, 16) : ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * ids = nullptr;
+        if (use_id) {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 16, n_tokens);
+            ggml_set_name(ids, "ids");
+            ids = ggml_view_2d(ctx, ids, 4, n_tokens, ids->nb[1], 0);
+        }
+
+        // use x and w early, so no OP_NONE ends up between rms_norm and mul (that would block the fusion)
+        x = ggml_add(ctx, x, w);
+        ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_tensor * out;
+        if (use_id) {
+            out = ggml_mul_mat_id(ctx, a, ggml_reshape_3d(ctx, cur, k, 1, n_tokens), ids);
+            out->op_params[0] = skip ? 1 : 0;
+        } else {
+            out = ggml_mul_mat(ctx, a, cur);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 16);
+        if (!skip) {
+            return;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+                continue;
+            }
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<int32_t> data(t->ne[0]);
+                ggml_backend_tensor_get(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                for (int i = 1; i < 4; i += 2) {
+                    data[i] = -1;
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // GGML_OP_MUL_MAT_ID + GGML_OP_ADD or GGML_OP_MUL
 struct test_mul_mat_id_fusion : public test_case {
     const ggml_type type_a;
@@ -13908,6 +14098,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 160, 8, true, 4096, 32, 7168));
 #endif
 
+    // mmvq-p60: residual adds fused into the RMS norm that follows
+    for (int nadd : { 1, 2 }) {
+        for (int64_t nt : { 1, 3 }) {
+            test_cases.emplace_back(new test_p60_add_norm(nadd, nt, false));
+            test_cases.emplace_back(new test_p60_add_norm(nadd, nt, true));
+        }
+    }
+
+    // mmvq-p60: fused swiglu filling the activation cache for ffn_down
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int64_t nt : { 1, 3 }) {
+            test_cases.emplace_back(new test_p60_glu_matmul(t, nt));
+        }
+    }
+
+    // mmvq-p60: fused RMS norm filling the activation cache for the matmul that follows
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_p60_norm_matmul(t, 2048, 1, false));
+        test_cases.emplace_back(new test_p60_norm_matmul(t, 2048, 2, false));
+        if (t != GGML_TYPE_Q8_0) {
+            for (int64_t nt : { 1, 3 }) {
+                test_cases.emplace_back(new test_p60_norm_matmul(t, 512, nt, true, false));
+            }
+        }
+    }
 #if 0
     // > 4GB A matrix. Too slow to be enabled by default.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16,  900000,  3, 2592, {1, 1}, {1, 1}));

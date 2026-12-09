@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1248,6 +1249,20 @@ struct ggml_backend_sched {
     size_t context_buffer_size;
 
     bool op_offload;
+    // upload the offloaded weights of the next splits while the current one computes [LLAMA_SCHED_WPF=<MiB>]
+    size_t                wpf_size;
+    ggml_backend_t        wpf_backend;
+    ggml_backend_buffer_t wpf_buf;
+    ggml_backend_event_t  wpf_ev_up;
+    ggml_backend_event_t  wpf_ev_free;
+    struct ggml_tensor *  wpf_src[8];
+    size_t                wpf_off[8];
+    bool                  wpf_done[8];
+    int                   wpf_n;
+    bool                  wpf_tried;
+    bool                  wpf_off_graph;
+    bool                  wpf_borrowed;
+
 
     int debug;
 
@@ -1486,6 +1501,10 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
     return buft != NULL && ggml_backend_supports_buft(sched->backends[backend_id], buft);
 }
 
+static bool ggml_backend_sched_src_needs_copy(ggml_backend_sched_t sched, struct ggml_tensor * src, int src_backend_id, int cur_backend_id) {
+    return src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id);
+}
+
 static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, struct ggml_tensor * node, int cur_backend_id, int * node_backend_id) {
     if (ggml_backend_supports_op(sched->backends[cur_backend_id], node)) {
         *node_backend_id = cur_backend_id;
@@ -1495,6 +1514,8 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    static const char * cap_env    = getenv("GGML_SCHED_SPLIT_INPUTS_CAP");
+    static const bool   cap_inputs = cap_env && atoi(cap_env);
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -1772,6 +1793,23 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         }
                     }
                 }
+                // Without this cap a split takes any number of inputs, and the device copies of large
+                // host-side inputs (KQ mask, indexer scores) then all stay live across one long split.
+                if (!need_new_split && cap_inputs && split->n_inputs > GGML_SCHED_MAX_SPLIT_INPUTS - GGML_MAX_SRC) {
+                    int n_new = 0;
+                    for (int j = 0; j < GGML_MAX_SRC; j++) {
+                        struct ggml_tensor * src = node->src[j];
+                        if (src == NULL || std::find(node->src, node->src + j, src) != node->src + j) {
+                            continue;
+                        }
+                        const size_t id = hash_id(src);
+                        if (ggml_backend_sched_src_needs_copy(sched, src, sched->hv_tensor_backend_ids[id], cur_backend_id) &&
+                            tensor_id_copy(id, cur_backend_id, 0) == NULL) {
+                            n_new++;
+                        }
+                    }
+                    need_new_split = split->n_inputs + n_new > GGML_SCHED_MAX_SPLIT_INPUTS;
+                }
             }
 
             if (node_backend_id != cur_backend_id || need_new_split) {
@@ -1806,7 +1844,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 const int src_backend_id = sched->hv_tensor_backend_ids[src_id];
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
-                if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                if (ggml_backend_sched_src_needs_copy(sched, src, src_backend_id, cur_backend_id)) {
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
@@ -2150,11 +2188,196 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+static bool sched_backend_is_cpu(ggml_backend_t backend) {
+    return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
     return t->buffer != NULL &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(t->buffer);
 }
+
+static ggml_backend_buffer_t g_stage_buf    = NULL;
+static size_t                g_stage_size   = 0;
+static std::atomic<uint64_t> g_stage_epoch  { 0 };
+static std::atomic<size_t>   g_stage_extent { 0 };
+#define GGML_SCHED_MAX_STAGE_PRODUCERS 16
+static ggml_backend_t        g_stage_producers[GGML_SCHED_MAX_STAGE_PRODUCERS] = { NULL };
+static int                   g_stage_n_producers = 0;
+
+// a producer that does not fit cannot be synchronized, so it does not get to borrow either
+static bool stage_producer_add(ggml_backend_t backend) {
+    for (int i = 0; i < g_stage_n_producers; i++) {
+        if (g_stage_producers[i] == backend) {
+            return true;
+        }
+    }
+    if (g_stage_n_producers == GGML_SCHED_MAX_STAGE_PRODUCERS) {
+        return false;
+    }
+    g_stage_producers[g_stage_n_producers++] = backend;
+    return true;
+}
+
+static void stage_producer_del(ggml_backend_t backend) {
+    for (int i = 0; i < g_stage_n_producers; i++) {
+        if (g_stage_producers[i] == backend) {
+            g_stage_producers[i] = g_stage_producers[--g_stage_n_producers];
+            g_stage_producers[g_stage_n_producers] = NULL;
+            return;
+        }
+    }
+}
+
+void ggml_backend_sched_set_staging_area(ggml_backend_buffer_t buffer, size_t size) {
+    g_stage_buf  = buffer;
+    g_stage_size = buffer ? std::min(size, ggml_backend_buffer_get_size(buffer)) : 0;
+}
+
+// the staging uploads run on their own backend, which no graph-level synchronize covers
+void ggml_backend_sched_staging_synchronize(void) {
+    for (int i = 0; i < g_stage_n_producers; i++) {
+        ggml_backend_synchronize(g_stage_producers[i]);
+    }
+}
+
+void ggml_backend_sched_clear_staging_area(ggml_backend_buffer_t buffer) {
+    if (g_stage_buf == buffer) {
+        g_stage_buf  = NULL;
+        g_stage_size = 0;
+    }
+}
+
+uint64_t ggml_backend_sched_staging_epoch(size_t * extent) {
+    if (extent) {
+        *extent = g_stage_extent.load();
+    }
+    return g_stage_epoch.load();
+}
+
+static bool sched_is_offloaded_weight(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split, int backend_id, struct ggml_tensor * input) {
+    if (split->graph.n_nodes == 0 || !input->buffer || (input->flags & GGML_TENSOR_FLAG_INPUT) ||
+        ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || !ggml_backend_buffer_is_host(input->buffer)) {
+        return false;
+    }
+    const ggml_tensor * node = split->graph.nodes[0];
+    return node->op == GGML_OP_MUL_MAT_ID && node->src[0] == tensor_copy(input, backend_id, sched->cur_copy);
+}
+
+static void sched_wpf_view(ggml_backend_sched_t sched, const ggml_tensor * like, size_t off, ggml_tensor * out) {
+    *out = *like;
+    out->op       = GGML_OP_NONE;
+    out->view_src = NULL;
+    out->view_offs = 0;
+    out->extra    = NULL;
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        out->src[i] = NULL;
+    }
+    out->buffer = sched->wpf_buf;
+    out->data   = (char *) ggml_backend_buffer_get_base(sched->wpf_buf) + off;
+}
+
+static bool sched_wpf_ready(ggml_backend_sched_t sched, ggml_backend_t gpu) {
+    if (!sched->wpf_tried) {
+        sched->wpf_tried = true;
+        const char * e = getenv("LLAMA_SCHED_WPF");
+        sched->wpf_size = e ? (size_t) atoll(e) << 20 : 0;
+        if (sched->wpf_size) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(gpu);
+            sched->wpf_backend = ggml_backend_dev_init(dev, NULL);
+            if (g_stage_buf && ggml_backend_buffer_get_type(g_stage_buf) == ggml_backend_get_default_buffer_type(gpu)) {
+                sched->wpf_size     = std::min(sched->wpf_size, g_stage_size);
+                sched->wpf_buf      = g_stage_buf;
+                sched->wpf_borrowed = true;
+            } else {
+                sched->wpf_buf  = sched->wpf_backend ? ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(gpu), sched->wpf_size) : NULL;
+            }
+            sched->wpf_ev_up   = ggml_backend_event_new(dev);
+            sched->wpf_ev_free = ggml_backend_event_new(dev);
+            if (!sched->wpf_backend || !sched->wpf_buf || !sched->wpf_ev_up || !sched->wpf_ev_free) {
+                GGML_LOG_WARN("%s: weight prefetch disabled\n", __func__);
+                sched->wpf_size = 0;
+            } else if (sched->wpf_borrowed && !stage_producer_add(sched->wpf_backend)) {
+                GGML_LOG_WARN("%s: weight prefetch disabled: no staging producer slot\n", __func__);
+                sched->wpf_size = 0;
+            }
+        }
+    }
+    return sched->wpf_size > 0;
+}
+
+// the input was uploaded ahead of time: bring it over from the staging area instead of the host
+static bool sched_wpf_take(ggml_backend_sched_t sched, ggml_backend_t backend, struct ggml_tensor * input, struct ggml_tensor * input_cpy) {
+    if (ggml_backend_get_device(backend) != ggml_backend_get_device(sched->wpf_backend)) {
+        return false;
+    }
+    for (int i = 0; i < sched->wpf_n; ++i) {
+        if (sched->wpf_src[i] != input || sched->wpf_done[i]) {
+            continue;
+        }
+        ggml_backend_event_wait(backend, sched->wpf_ev_up);
+        struct ggml_tensor v;
+        sched_wpf_view(sched, input, sched->wpf_off[i], &v);
+        ggml_backend_tensor_copy_async(backend, backend, &v, input_cpy);
+        sched->wpf_done[i] = true;
+        bool all = true;
+        for (int j = 0; j < sched->wpf_n; ++j) {
+            all = all && sched->wpf_done[j];
+        }
+        if (all) {
+            ggml_backend_event_record(sched->wpf_ev_free, backend);
+            sched->wpf_n = 0;
+        }
+        return true;
+    }
+    return false;
+}
+
+// called after split_id was queued: stage the offloaded weights of the splits that follow
+static void sched_wpf_stage(ggml_backend_sched_t sched, struct ggml_backend_sched_split * splits, int split_id) {
+    if (sched->wpf_n > 0) {
+        return;
+    }
+    size_t off = 0;
+    for (int j = split_id + 1; j < sched->n_splits && sched->wpf_n < 8; ++j) {
+        struct ggml_backend_sched_split * sp = &splits[j];
+        for (int k = 0; k < sp->n_inputs; ++k) {
+            struct ggml_tensor * in = sp->inputs[k];
+            if (!sched_is_offloaded_weight(sched, sp, sp->backend_id, in) ||
+                    ggml_backend_get_device(sched->backends[sp->backend_id]) != ggml_backend_get_device(sched->wpf_backend)) {
+                continue;
+            }
+            const size_t sz = GGML_PAD(ggml_nbytes(in), 256);
+            if (off + sz > sched->wpf_size || sched->wpf_n == 8) {
+                goto done;
+            }
+            sched->wpf_src[sched->wpf_n]  = in;
+            sched->wpf_off[sched->wpf_n]  = off;
+            sched->wpf_done[sched->wpf_n] = false;
+            sched->wpf_n++;
+            off += sz;
+        }
+    }
+done:
+    if (sched->wpf_n == 0) {
+        return;
+    }
+    if (sched->wpf_borrowed) {
+        size_t ext = g_stage_extent.load();
+        while (ext < off && !g_stage_extent.compare_exchange_weak(ext, off)) {
+        }
+        g_stage_epoch++;
+    }
+    ggml_backend_event_wait(sched->wpf_backend, sched->wpf_ev_free);
+    for (int i = 0; i < sched->wpf_n; ++i) {
+        struct ggml_tensor v;
+        sched_wpf_view(sched, sched->wpf_src[i], sched->wpf_off[i], &v);
+        ggml_backend_tensor_set_async(sched->wpf_backend, &v, sched->wpf_src[i]->data, 0, ggml_nbytes(sched->wpf_src[i]));
+    }
+    ggml_backend_event_record(sched->wpf_ev_up, sched->wpf_backend);
+}
+
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
@@ -2198,6 +2421,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
     } else {
         ggml_backend_synchronize(split_backend);
+    }
+
+    if (sched->wpf_n > 0 && sched_wpf_take(sched, split_backend, input, input_cpy)) {
+        return false;  // staged already: this is what the pre-refactor `continue` in the input loop did
     }
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
@@ -2285,6 +2512,41 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    sched->wpf_n = 0;
+    sched->wpf_off_graph = false;
+    bool wpf = false;
+    for (int b = 0; b < sched->n_backends && !wpf; b++) {
+        if (!sched_backend_is_cpu(sched->backends[b])) {
+            wpf = sched_wpf_ready(sched, sched->backends[b]);
+        }
+    }
+    // the owner may have taken the area back since it was borrowed, which also retires the guards below
+    if (wpf && sched->wpf_borrowed && (sched->wpf_buf != g_stage_buf || g_stage_size < sched->wpf_size)) {
+        sched->wpf_size = 0;
+        stage_producer_del(sched->wpf_backend);
+        wpf = false;
+    }
+    if (wpf && sched->wpf_borrowed) {
+        bool offload = false;
+        for (int i = 0; i < sched->n_splits && !offload; i++) {
+            for (int k = 0; k < splits[i].n_inputs && !offload; k++) {
+                offload = sched_is_offloaded_weight(sched, &splits[i], splits[i].backend_id, splits[i].inputs[k]);
+            }
+        }
+        for (int i = 0; i < sched->n_splits && offload && !sched->wpf_off_graph; i++) {
+            const struct ggml_cgraph * g = &splits[i].graph;
+            for (int n = 0; n < g->n_nodes && !sched->wpf_off_graph; n++) {
+                for (int j = 0; j < GGML_MAX_SRC; j++) {
+                    const ggml_tensor * t = g->nodes[n]->src[j];
+                    if (t && (t->buffer == g_stage_buf || (t->view_src && t->view_src->buffer == g_stage_buf))) {
+                        sched->wpf_off_graph = true;
+                        break;
+                    }
+                }
+            }
+        }
+        sched->wpf_off_graph = sched->wpf_off_graph || !offload;
+    }
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2329,6 +2591,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
+                if (wpf && !sched->wpf_off_graph && !sched_backend_is_cpu(split_backend)) {
+                    sched_wpf_stage(sched, splits, split_id);
+                }
         } else {
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
@@ -2407,6 +2672,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
     sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
 
+    // Initialise the whole table exactly once here.  ggml_backend_sched_reset then only restores
+    // entries flagged in the used bitmap, which relies on the invariant that unused entries are
+    // always (-1, NULL, false) - including hv_tensor_requires_copy, which upstream added after this
+    // patch was first written.
+    memset(sched->hv_tensor_backend_ids,   -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
+    memset(sched->hv_tensor_copies,         0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    memset(sched->hv_tensor_requires_copy,  0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
     const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
     sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
@@ -2461,6 +2734,15 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
     }
+    ggml_backend_event_free(sched->wpf_ev_up);
+    ggml_backend_event_free(sched->wpf_ev_free);
+    if (sched->wpf_buf && !sched->wpf_borrowed) {
+        ggml_backend_buffer_free(sched->wpf_buf);
+    }
+    if (sched->wpf_backend) {
+        stage_producer_del(sched->wpf_backend);
+        ggml_backend_free(sched->wpf_backend);
+    }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
     ggml_hash_set_free(&sched->hash_set);
@@ -2486,10 +2768,39 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     // reset state for the next run
     if (!sched->is_reset) {
+        // The hash table is sized from graph_size, so it holds tens of thousands of entries, while
+        // a single graph fills only a few thousand.  memset-ing the whole table costs over 100 us
+        // per graph (measured: 94 ms over 800 graphs, 1.2% of decode).  Walk the used bitmap and
+        // restore only the entries that were touched.  Untouched entries stay at (-1, NULL, false)
+        // because ggml_backend_sched_new initialised them there.
+        const size_t n_words = ggml_bitset_size(sched->hash_set.size);
+        const size_t stride  = (size_t) sched->n_backends * sched->n_copies;
+
+        for (size_t w = 0; w < n_words; ++w) {
+            ggml_bitset_t bits = sched->hash_set.used[w];
+            if (bits == 0) {
+                continue;
+            }
+
+            const size_t base = w << BITSET_SHR;
+
+            for (size_t b = 0; b < sizeof(ggml_bitset_t)*8; ++b) {
+                if ((bits & (((ggml_bitset_t) 1) << b)) == 0) {
+                    continue;
+                }
+
+                const size_t i = base + b;
+                if (i >= sched->hash_set.size) {
+                    break;
+                }
+
+                sched->hv_tensor_backend_ids[i] = -1;
+                memset(&sched->hv_tensor_copies[i*stride], 0, stride*sizeof(struct ggml_tensor *));
+                sched->hv_tensor_requires_copy[i] = false;
+            }
+        }
+
         ggml_hash_set_reset(&sched->hash_set);
-        memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
-        memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
-        memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
         sched->is_reset = true;
     }
     sched->is_alloc = false;

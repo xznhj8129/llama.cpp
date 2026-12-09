@@ -355,6 +355,78 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     return ggml_scale(ctx, acc, 1.0f / (float) hc);
 }
 
+bool llama_model_qwen4exp::graph::hc_prescaled(const ggml_tensor * w) const {
+    const bool folded = static_cast<const llama_model_qwen4exp &>(model).hc_prescaled_set.count(w) > 0;
+    if (folded && loras) {
+        for (const auto & [adapter, scale] : *loras) {
+            if (scale != 0.0f && adapter->get_weight(const_cast<ggml_tensor *>(w))) {
+                GGML_ABORT("LLAMA_QWEN4EXP_HC_FOLD=1 cannot be combined with a LoRA adapter on the hc weights");
+            }
+        }
+    }
+    return folded;
+}
+
+// Divides every scale of the tensor by 4 in place. Returns false, leaving the tensor untouched,
+// if any scale would round, which can only happen when it lands in the subnormal range.
+static bool qwen4exp_div4_exact(ggml_tensor * t) {
+    if (!t || !t->data || !t->buffer || ggml_backend_buffer_is_host(t->buffer)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+    if (t->type == GGML_TYPE_Q8_0) {
+        const size_t bs = ggml_type_size(GGML_TYPE_Q8_0);
+        for (size_t o = 0; o < buf.size(); o += bs) {
+            ggml_fp16_t h;
+            memcpy(&h, &buf[o], sizeof(h));
+            const float q = ggml_fp16_to_fp32(h) * 0.25f;
+            const ggml_fp16_t hq = ggml_fp32_to_fp16(q);
+            // a matmul that dequantizes to F16 must not see the products leave the normal range
+            if (ggml_fp16_to_fp32(hq) != q || (q != 0.0f && fabsf(q) < 6.103515625e-05f)) {
+                return false;
+            }
+            memcpy(&buf[o], &hq, sizeof(hq));
+        }
+    } else if (t->type == GGML_TYPE_F32) {
+        for (size_t o = 0; o < buf.size(); o += sizeof(float)) {
+            float f;
+            memcpy(&f, &buf[o], sizeof(f));
+            const float q = f * 0.25f;
+            if (q * 4.0f != f) {
+                return false;
+            }
+            memcpy(&buf[o], &q, sizeof(q));
+        }
+    } else {
+        return false;
+    }
+    ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+    return true;
+}
+
+void llama_model_qwen4exp::hc_fold_impl() const {
+    const char * e = getenv("LLAMA_QWEN4EXP_HC_FOLD");
+    if (!e || !atoi(e) || hparams.dsv4_hc_mult != 4) {
+        return;
+    }
+    std::vector<ggml_tensor *> ws = { hc_head_down };
+    for (const auto & l : layers) {
+        ws.insert(ws.end(), { l.hc_attn_down, l.hc_ffn_down, l.hc_attn_inject, l.hc_ffn_inject });
+    }
+    for (ggml_tensor * w : ws) {
+        if (qwen4exp_div4_exact(w)) {
+            hc_prescaled_set.insert(w);
+        }
+    }
+    LLAMA_LOG_INFO("%s: folded 1/hc into %zu of %zu hc weights\n", __func__, hc_prescaled_set.size(), ws.size());
+}
+
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
 llama_model_qwen4exp::graph::hc_mix
@@ -388,7 +460,10 @@ llama_model_qwen4exp::graph::build_hc_mix(
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
-        lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
+        lo = build_lora_mm(w_down, xn);
+        if (!hc_prescaled(w_down)) {
+            lo = ggml_scale(ctx0, lo, 1.0f / (float) hc);
+        }
     }
     lo = ggml_silu(ctx0, lo);
     ggml_tensor * gate = build_lora_mm(w_up, lo);
@@ -406,21 +481,24 @@ llama_model_qwen4exp::graph::build_hc_mix(
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
 
         // collapse the streams by their mean
-        mixed = ggml_view_2d(ctx0, gated, n_embd, nt,
-                ggml_row_size(gated->type, n_embd) * hc, 0);
-        mixed = ggml_cont(ctx0, mixed);
-        for (int64_t c = 1; c < hc; ++c) {
+        for (int64_t c = 0; c < hc; ++c) {
             ggml_tensor * s = ggml_view_2d(ctx0, gated, n_embd, nt,
                     ggml_row_size(gated->type, n_embd) * hc,
                     ggml_row_size(gated->type, n_embd) * c);
-            mixed = ggml_add(ctx0, mixed, s);
+            mixed = mixed ? ggml_add(ctx0, mixed, s) : s;
+        }
+        if (hc == 1) {
+            mixed = ggml_cont(ctx0, mixed);
         }
         mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
     }
     cb(mixed, "hc_mixed", il);
 
     if (!w_down_inject && w_inject) {
-        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+        inject = build_lora_mm(w_inject, xn);
+        if (!hc_prescaled(w_inject)) {
+            inject = ggml_scale(ctx0, inject, 1.0f / (float) hc);
+        }
         cb(inject, "hc_inject", il);
     }
 
@@ -460,6 +538,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
+    static_cast<const llama_model_qwen4exp &>(model).hc_fold();
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
 
@@ -589,6 +668,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
+    static_cast<const llama_model_qwen4exp &>(model).hc_fold();
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
     ASSERT_EMBD_OR_TOKEN(ubatch);
 

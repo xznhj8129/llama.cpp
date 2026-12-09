@@ -3247,20 +3247,43 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
-        if (kv_rows) {
-            cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
-                                           hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        // GGML_CUDA_P60_EXACT: generation steps (decode, MTP verify) run attention one token at a time, each over the KV length that
+        // single-token decode uses at that position (pad(pos + 1, 256)), so the kernel sees the same shapes as decode.
+        static const bool exact = getenv("GGML_CUDA_P60_EXACT") != nullptr && atoi(getenv("GGML_CUDA_P60_EXACT")) != 0;
+        const int64_t n_tok = q->ne[1];
+        if (exact && bias == nullptr && !kv_rows && n_tok <= 8 && (int64_t) n_outputs == n_tok && n_stream == 1 && !v_trans && !v_mla && sinks == nullptr && kq_mask != nullptr &&
+                ubatch.pos != nullptr && ubatch.n_tokens == (uint32_t) n_tok && k->ne[1] % 256 == 0) {
+            cur = nullptr;
+            for (int64_t t = 0; t < n_tok; t++) {
+                const int64_t n_kv_t = std::min<int64_t>(k->ne[1], std::max<int64_t>(256, GGML_PAD((int64_t) ubatch.pos[t] + 1, 256)));
+                ggml_tensor * q_t = ggml_view_4d(ctx0, q, q->ne[0], 1, q->ne[2], q->ne[3], q->nb[1], q->nb[2], q->nb[3], t*q->nb[1]);
+                ggml_tensor * k_t = ggml_view_4d(ctx0, k, k->ne[0], n_kv_t, k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+                ggml_tensor * v_t = ggml_view_4d(ctx0, v, v->ne[0], n_kv_t, v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0);
+                ggml_tensor * m_t = ggml_view_4d(ctx0, kq_mask, n_kv_t, 1, kq_mask->ne[2], kq_mask->ne[3],
+                                                 kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], t*kq_mask->nb[1]);
+                ggml_tensor * o_t = ggml_flash_attn_ext(ctx0, q_t, k_t, v_t, m_t, kq_scale, hparams.f_max_alibi_bias,
+                                                        hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, o_t, il});
+                ggml_flash_attn_ext_set_n_kv_max(o_t, static_cast<int32_t>(std::min<int64_t>(n_kv_max, n_kv_t)));
+                ggml_prec_set_acc(o_t, GGML_PREC_F32);
+                cur = cur ? ggml_concat(ctx0, cur, o_t, 2) : o_t;
+            }
         } else {
-            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
-                                      hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-        }
-        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+            if (kv_rows) {
+                cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
+                                               hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            } else {
+                cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+                                          hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            }
+            res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
-        ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
-        ggml_flash_attn_ext_set_sinks(cur, sinks);
-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-        ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
-        ggml_prec_set_acc(cur, GGML_PREC_F32);
+            ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+            ggml_flash_attn_ext_set_sinks(cur, sinks);
+            GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+            ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+            ggml_prec_set_acc(cur, GGML_PREC_F32);
+        }
 
         if (v_mla) {
 #if 0

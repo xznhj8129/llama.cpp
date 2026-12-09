@@ -1,4 +1,7 @@
 #include "mmvq.cuh"
+#include "mmvq-p100-body.cuh"
+#include "mmvq-f16-sm60.cuh"
+#include "mmvq-p60.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -295,8 +298,24 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
     }
 }
 
+int ggml_cuda_mmvq_mmid_override() {
+    static const int ov = [] {
+        const char * e = getenv("LLAMA_MMVQ_MMID_MAX");
+        const int v = e ? atoi(e) : 0;
+        // one block is warp_size x ncols_dst threads, and 32 is the widest instantiation
+        const int ws = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+        return v > 0 ? std::min(std::min(v, 32), 1024/ws) : 0;
+    }();
+    return ov;
+}
+
+int ggml_cuda_mmvq_mmid_cap() {
+    const int ov = ggml_cuda_mmvq_mmid_override();
+    return ov > MMVQ_MAX_BATCH_SIZE ? ov : MMVQ_MAX_BATCH_SIZE;
+}
+
 // Host function: returns the max batch size for the current arch+type at runtime.
-int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+static int get_mmvq_mmid_max_batch_native(ggml_type type, int cc) {
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);
@@ -330,7 +349,17 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
+int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+    if (const int ov = ggml_cuda_mmvq_mmid_override()) {
+        return ov;
+    }
+    return get_mmvq_mmid_max_batch_native(type, cc);
+}
+
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+    if (ggml_cuda_mmvq_p100_body_enabled()) {
+        return ggml_cuda_should_use_mmvq_p100(type, cc, ne11);
+    }
     if (!ggml_is_quantized(type)) {
         return false;
     }
@@ -483,11 +512,38 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
-static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, int small_k = 0, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
             return 2;
+        }
+        // On pre-Turing NVIDIA the block is 4 warps wide regardless of K, but
+        // a thread only enters the K loop if tid/(qi/vdr) < ncols_x/qk, so a small K leaves the tail
+        // of the block idle for the whole kernel. Measured on GP100 over a Qwen3.5-MoE decode step
+        // (nvprof, single-token MUL_MAT_ID launches, us per launch):
+        //
+        //   type     K     threads busy   4 warps   this patch
+        //   IQ3_XXS   512   16 of 128       64.03 -> 36.64  (1 warp)
+        //   Q3_K      512   32 of 128      106.59 -> 48.27  (1 warp)
+        //   IQ2_XS   2048   64 of 128       24.00 -> 20.76  (2 warps)
+        //   IQ4_XS    512   32 of 128       43.35 -> 27.38  (1 warp)
+        //   Q2_K     2048  128 of 128       unchanged, the block is already full
+        //
+        // small_k now carries the warp count the host computed as "just enough to cover K" (clamped
+        // to the 1 / 2 / 4 variants that are instantiated), so the idle tail is never launched; 0 keeps
+        // the table value. End to end this is +1.29% on MoE decode (realistic sampler, thermal
+        // cooldown, interleaved arms) and +0.12% on the dense 9B, with prefill and the speculative
+        // acceptance rate unchanged.
+        //
+        // The gain is smaller than the idle-thread ratio suggests because occupancy here is limited
+        // by REGISTERS, not by the block or thread cap: these kernels use 94-140 registers per
+        // thread, so a P100 SM holds about 640 threads rather than 2048.
+        //
+        // Scoped to GENERIC, which is what a GP100 (sm_60) gets: the PASCAL_DP4A table above is
+        // upstream's own tuning for cc 6.1/6.2 and keeps its 2-warp answer.
+        if (table_id == MMVQ_PARAMETERS_GENERIC && ncols_dst == 1 && small_k > 0) {
+            return small_k;
         }
         switch (ncols_dst) {
             case 1:
@@ -650,24 +706,45 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
     }
 }
 
-static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, int small_k = 0, int nwarps = 1) {
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
+                if (table_id == MMVQ_PARAMETERS_GENERIC) {
+                    // 4 rows per block is the measured optimum here and is independent of the warp
+                    // count, so small_k (now a warp-count override) must not pull this back to
+                    // nwarps. This is the same value the small_k and non-small_k branches both
+                    // produced before that change.
+                    return 4;
+                }
                 if (small_k) {
                     return nwarps;
                 }
                 if (table_id == MMVQ_PARAMETERS_GB10) {
                     return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
                 }
-                return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
+                // One output row per block re-reads the q8_1 activation row from L2 once per
+                // output row. On pre-Turing NVIDIA (measured on GP100/sm_60) MMVQ is limited by
+                // those loads, not by DRAM bandwidth (32-34% of peak) or by instruction count,
+                // so several rows per block pay off. Decode sweep (9B Q4_0, llama-bench tg32):
+                // 1 -> 46.9 / 2 -> 54.1 (+15.4%) / 4 -> 57.7 (+23.0%) / 8 -> 57.2 t/s.
+                // Turing+ / GCN are not measured here and keep the upstream value.
+                return (table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
             case 2:
             case 3:
             case 4:
+                // Same for the speculative-decoding verify batch (ncols_dst = n_draft + 1):
+                // +3.6% on top of the above.
+                return table_id == MMVQ_PARAMETERS_GENERIC ? 4 : 2;
             case 5:
             case 6:
             case 7:
             case 8:
+                // ncols_dst >= 5 keeps the upstream value of 2. Raising it to 4 there measured
+                // -0.11% end to end: for the same 247 matmuls the per-launch cost steps
+                // 16.57 / 21.78 / 25.95 / 27.89 us across widths 2/3/4/5, so 4->5 (+1.94) is a
+                // smaller step than 3->4 (+4.17) even at half the row reuse -- two rows per block
+                // is already the right choice at that width.
                 return 2;
             default:
                 return 1;
@@ -711,7 +788,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+template <ggml_type type, int ncols_dst, bool has_fusion, int small_k = 0, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -736,6 +813,15 @@ static __global__ void mul_mat_vec_q(
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
+
+    if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        iq3xxs_grid_smem_init(tid, blockDim.x*blockDim.y);
+    }
+    if constexpr (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_XXS ||
+                  type == GGML_TYPE_IQ2_XS) {
+        ksigns_smem_init(tid, blockDim.x*blockDim.y);
+    }
+
     const     int row0 = rows_per_cuda_block*blockIdx.x;
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
@@ -970,9 +1056,18 @@ static __global__ void mul_mat_vec_q(
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
+// one block is warp_size x ncols_dst threads, which has to stay inside the device's block limit:
+// a 64-lane device cannot take the widest instantiation at its nominal width
+template <ggml_type type, int c_max_ncols_dst>
+static constexpr __device__ int mmvq_moe_block_threads() {
+    return (c_max_ncols_dst ? c_max_ncols_dst : get_mmvq_mmid_max_batch_for_device<type>())*ggml_cuda_get_physical_warp_size() > 1024
+        ? 1024
+        : (c_max_ncols_dst ? c_max_ncols_dst : get_mmvq_mmid_max_batch_for_device<type>())*ggml_cuda_get_physical_warp_size();
+}
+
 // No shared memory reduction needed since each warp works alone.
-template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
-__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+template <ggml_type type, int c_rows_per_block, bool has_fusion = false, int c_max_ncols_dst = 0>
+__launch_bounds__(mmvq_moe_block_threads<type, c_max_ncols_dst>(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst_ptr,
@@ -1023,6 +1118,16 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     const uint32_t token_idx   = threadIdx.y;
+
+    // Must precede the early return below (contains a __syncthreads()).
+    if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        iq3xxs_grid_smem_init(warp_size*threadIdx.y + threadIdx.x, blockDim.x*blockDim.y);
+    }
+    if constexpr (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_XXS ||
+                  type == GGML_TYPE_IQ2_XS) {
+        ksigns_smem_init(warp_size*threadIdx.y + threadIdx.x, blockDim.x*blockDim.y);
+    }
+
     const int      row0        = c_rows_per_block*blockIdx.x;
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
@@ -1128,7 +1233,7 @@ static __global__ void mul_mat_vec_q_moe(
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
-        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false) {
+        const int warp_size, const mmvq_parameter_table_id table_id, const int small_k = 0, const bool halve_iters = false) {
     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
@@ -1137,7 +1242,7 @@ static std::pair<dim3, dim3> calc_launch_params(
     return {block_nums, block_dims};
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
+template<ggml_type type, int c_ncols_dst, int small_k = 0, bool halve_iters = false>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -1178,7 +1283,20 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
+    // This constant is hardcoded and architecture-independent, and the
+    // tuning behind "2 gives best perf" was not done on a GPU without native DP4A.  On sm_60
+    // the same knob in the non-MoE MMVQ kernel was worth +23% when raised from 1 to 4, and
+    // this kernel is 20.1% of a Qwen3.5-MoE decode step (nvprof, GP100).  Raising it to 4 is
+    // worth +1.9% end-to-end decode with the output unchanged bit for bit, and leaves prefill
+    // untouched (661.2 -> 660.9 t/s) because prefill uses MMQ rather than this kernel.
+    //
+    // Note this constant is NOT architecture-gated: every GPU gets 4, and upstream's 2 is not
+    // preserved anywhere.  Only sm_60 was measured.
+    //
+    // Measured with the baseline arm interleaved between candidates and a wait for the GPU to drop
+    // below 62 C before each run: a P100's boost clock sags from 1328 to 1101 MHz over a long
+    // benchmark, which is larger than the effect being measured.
+    constexpr int rows_per_block = 4;
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
@@ -1187,18 +1305,39 @@ static void mul_mat_vec_q_moe_launch(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
+    // __launch_bounds__ is compile time, so a batch past the built-in ceiling needs its own
+    // instantiation; keeping the default one untouched leaves its register budget alone.
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool wide = (int) ncols_dst > get_mmvq_mmid_max_batch_native(type, cc);
+
     if (has_fusion) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        if (wide) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, 32>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        }
     } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+        if (wide) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false, 32>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        }
     }
 }
 
@@ -1213,7 +1352,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT((int) ncols_dst <= ggml_cuda_mmvq_mmid_cap());
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -1233,11 +1372,28 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
-    const auto should_use_small_k = [&](int c_ncols_dst) {
+    const auto should_use_small_k = [&](int c_ncols_dst) -> int {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+        const bool is_nvidia_turing_plus  = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
+        const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
+
+        // On pre-Turing NVIDIA this returns a warp count instead of a flag.
+        // The type lists below were tuned for the old meaning of small_k -- raise rows_per_block to
+        // nwarps when K is small -- which on this table is a no-op, because the GENERIC branch of
+        // calc_rows_per_block already returns 4 for ncols_dst == 1 either way. Raising rows_per_block also cannot
+        // help: rows are iterated by the same threads, so the idle ones stay idle. What costs time
+        // is the idle tail of the 4-warp block, so the choice is purely "how many warps does K
+        // need". Q2_K and the attention tensors need all 4 and are left alone by the test below.
+        if (table_id == MMVQ_PARAMETERS_GENERIC && is_nvidia_pascal_older && c_ncols_dst == 1) {
+            const int need = (blocks_per_row_x + blocks_per_iter_1warp - 1) / blocks_per_iter_1warp;
+            if (need >= nwarps) {
+                return 0;
+            }
+            return need <= 1 ? 1 : 2;
+        }
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
             GGML_TYPE_IQ3_XXS,
@@ -1247,14 +1403,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
             GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,   GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
             GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,   GGML_TYPE_IQ4_XS,
         };
+        // Pascal returned above, so the pre-Turing arm of the tests below is unreachable and
+        // slow_pascal no longer excludes anything: what a Pascal device gets is decided entirely
+        // by whether K needs fewer than the table's four warps.
         constexpr std::array<ggml_type, 3> slow_pascal = {
             GGML_TYPE_IQ3_S,
             GGML_TYPE_Q2_K,
             GGML_TYPE_Q3_K,
         };
-
-        const bool is_nvidia_turing_plus  = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
-        const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
 
         if (is_nvidia_turing_plus) {
             if (ncols_dst == 1 &&
@@ -1267,7 +1423,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
             use = false;
         }
 
-        return use;
+        // Above this point the only GENERIC device that computed a warp count is Pascal, and it
+        // has already returned. For every other GENERIC device (Volta through Blackwell) a 1 here
+        // would be read by calc_nwarps as "one warp" and collapse a 4-warp block. Upstream's flag
+        // is a no-op for them anyway: calc_rows_per_block returns 4 for ncols_dst == 1 either way.
+        if (table_id == MMVQ_PARAMETERS_GENERIC) {
+            return 0;
+        }
+
+        return use ? 1 : 0;
     };
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
@@ -1309,11 +1473,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
-                constexpr bool c_small_k = decltype(small_k_tag)::value;
+                constexpr int  c_small_k = decltype(small_k_tag)::value;
                 // Types the table does not promote would compile a second, identical kernel.
                 constexpr bool c_promoted =
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, 0, true) !=
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, 0, false);
 
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 
@@ -1326,12 +1490,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stream);
             };
 
-            if (should_use_small_k(c_ncols_dst)) {
-                launch(std::true_type{},  std::false_type{});
+            const int use_small_k = should_use_small_k(c_ncols_dst);
+
+            if (use_small_k == 2) {
+                launch(std::integral_constant<int, 2>{}, std::false_type{});
+            } else if (use_small_k == 1) {
+                launch(std::integral_constant<int, 1>{}, std::false_type{});
             } else if (should_halve_iters()) {
-                launch(std::false_type{}, std::true_type{});
+                launch(std::integral_constant<int, 0>{}, std::true_type{});
             } else {
-                launch(std::false_type{}, std::false_type{});
+                launch(std::integral_constant<int, 0>{}, std::false_type{});
             }
         } break;
         case 2: {
@@ -1546,12 +1714,304 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// Q8_0 x q8_1, one column, on the GENERIC table (pre-Turing NVIDIA): the same thread -> (row, block, quants) mapping,
+// accumulation order and reduction as mul_mat_vec_q<Q8_0, 1, false> (4 warps, 4 rows per block, vdr 2), so the output
+// is bit-identical, but the block's 4 rows are staged through shared memory with coalesced 16-byte loads, 64 q8_0
+// blocks (2176 bytes) per row at a time, instead of reading every weight int as two 16-bit loads (q8_0 blocks are
+// only 2-byte aligned). The next chunk is loaded into registers during the math. ~20-30% faster on GP100.
+template <int nchunks>
+static __global__ void __launch_bounds__(4*WARP_SIZE, 1) mul_mat_vec_q8_0_staged(
+        const char * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst, const int64_t row_bytes) {
+    constexpr int qi = QI8_0, vdr = VDR_Q8_0_Q8_1_MMVQ, nwarps = 4, rows = 4, warp_size = WARP_SIZE;
+    static_assert(warp_size == 32 && qi/vdr == 4, "mapping assumes 32 lanes and 4 threads per q8_0 block");
+    constexpr int chunk_blocks = 64;                      // q8_0 blocks per row and chunk
+    constexpr int ch  = chunk_blocks*sizeof(block_q8_0)/16; // 136 uint4 per row and chunk
+    constexpr int tot = rows*ch;
+    constexpr int per = (tot + nwarps*warp_size - 1)/(nwarps*warp_size);
+    static_assert(chunk_blocks*sizeof(block_q8_0) % 16 == 0, "");
+
+    __shared__ uint4 sm[tot];
+    const int tid  = warp_size*threadIdx.y + threadIdx.x;
+    const int row0 = rows*blockIdx.x;
+    const int kqs  = vdr * (tid % (qi/vdr));
+
+    uint4 g[per];
+    auto load = [&](const int c) {
+#pragma unroll
+        for (int j = 0; j < per; ++j) {
+            const int idx = tid + nwarps*warp_size*j;
+            if (tot % (nwarps*warp_size) == 0 || idx < tot) {
+                g[j] = __ldg((const uint4 *) (vx + (int64_t) (row0 + idx/ch)*row_bytes) + c*ch + idx % ch);
+            }
+        }
+    };
+    load(0);
+
+    float tmp[rows] = { 0.0f };
+#pragma unroll
+    for (int c = 0; c < nchunks; ++c) {
+        if (c > 0) {
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < per; ++j) {
+            const int idx = tid + nwarps*warp_size*j;
+            if (tot % (nwarps*warp_size) == 0 || idx < tot) {
+                sm[idx] = g[j];
+            }
+        }
+        __syncthreads();
+        if (c + 1 < nchunks) {
+            load(c + 1);
+        }
+        // kbx = tid/4 + 32*n in stock's loop, n = 2*c + it
+#pragma unroll
+        for (int it = 0; it < chunk_blocks*qi/(vdr*nwarps*warp_size); ++it) {
+            const int kl = tid / (qi/vdr) + it*(vdr*nwarps*warp_size/qi);
+#pragma unroll
+            for (int i = 0; i < rows; ++i) {
+                tmp[i] += vec_dot_q8_0_q8_1((const char *) sm + i*ch*16, &y[c*chunk_blocks + kl], kl, kqs);
+            }
+        }
+    }
+
+    __shared__ float tmp_shared[nwarps-1][1][rows][warp_size];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int i = 0; i < rows; ++i) {
+            tmp_shared[threadIdx.y-1][0][i][threadIdx.x] = tmp[i];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+#pragma unroll
+        for (int l = 0; l < nwarps-1; ++l) {
+            tmp[i] += tmp_shared[l][0][i][threadIdx.x];
+        }
+        tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
+        if (threadIdx.x == i) {
+            dst[row0 + i] = tmp[i];
+        }
+    }
+}
+
+// Takes the single-column dense Q8_0 case when the staged kernel above reproduces stock exactly; returns false otherwise.
+// On by default (GGML_CUDA_P60_MMVQ=0 turns it off); GGML_CUDA_P60_Q8_STAGED=0 turns it off.
+static bool mul_mat_vec_q8_0_staged_try(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion, const char * src1_q8_1, cudaStream_t stream) {
+    static const bool enabled = (getenv("GGML_CUDA_P60_MMVQ") == nullptr || atoi(getenv("GGML_CUDA_P60_MMVQ")) != 0) &&
+        (getenv("GGML_CUDA_P60_Q8_STAGED") == nullptr || atoi(getenv("GGML_CUDA_P60_Q8_STAGED")) != 0);
+    if (!enabled || src0->type != GGML_TYPE_Q8_0 || ids != nullptr) {
+        return false;
+    }
+    if (fusion && (fusion->gate || fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale)) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_DP4A || get_device_table_id(cc) != MMVQ_PARAMETERS_GENERIC ||
+            calc_nwarps(GGML_TYPE_Q8_0, 1, MMVQ_PARAMETERS_GENERIC) != 4 || calc_rows_per_block(GGML_TYPE_Q8_0, 1, MMVQ_PARAMETERS_GENERIC) != 4) {
+        return false;
+    }
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1];
+    if ((ne00 != 2048 && ne00 != 4096) || ne01 % 4 != 0 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[1] != 1 ||
+            src0->nb[1] != (size_t) ne00/QK8_0*sizeof(block_q8_0) || ((uintptr_t) src0->data) % 16 != 0 ||
+            dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const dim3 grid(ne01/4), block(WARP_SIZE, 4);
+    if (ne00 == 2048) {
+        mul_mat_vec_q8_0_staged<1><<<grid, block, 0, stream>>>((const char *) src0->data, (const block_q8_1 *) src1_q8_1, (float *) dst->data, src0->nb[1]);
+    } else {
+        mul_mat_vec_q8_0_staged<2><<<grid, block, 0, stream>>>((const char *) src0->data, (const block_q8_1 *) src1_q8_1, (float *) dst->data, src0->nb[1]);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+
+// Q6_K x q8_1, 1-3 columns, on the GENERIC table, for the vdr 2 mapping llama.cpp v0.8.0 uses: same per-lane
+// products, accumulation order and reduction as mul_mat_vec_q<GGML_TYPE_Q6_K, ncols_dst, false>, so the output
+// is bit-identical, but the 4 rows of each chunk are staged through shared memory with coalesced 8-byte loads
+// (q6_K rows are 210 B per superblock, so only 2-byte aligned on their own) and the next chunk loads while
+// this one is summed. With qi=32 and vdr=2 a warp takes two superblocks at a time - lanes 0..15 the first and
+// lanes 16..31 the second, each with iqs = 2*(lane%16) - and the block covers vdr*nwarps*warp_size/qi = 8
+// superblocks per row per iteration, which is what a chunk stages.
+template <int ncols_dst>
+static __global__ void __launch_bounds__(4*WARP_SIZE, 1) mul_mat_vec_q6_K_staged(
+        const char * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst, const int64_t row_bytes,
+        const int nchunks, const int blocks_per_row_x, const int stride_col_y, const int stride_col_dst) {
+    constexpr int nwarps = 4, rows = 4, warp_size = WARP_SIZE, vdr = VDR_Q6_K_Q8_1_MMVQ, qi = QI6_K;
+    constexpr int sbs = vdr*nwarps*warp_size/qi;                    // superblocks per row and chunk
+    constexpr int ch  = sbs*sizeof(block_q6_K)/8;                   // uint2 per row and chunk
+    constexpr int tot = rows*ch;
+    constexpr int per = (tot + nwarps*warp_size - 1)/(nwarps*warp_size);
+    static_assert(QI6_K == 32 && vdr == 2 && sbs == 8 && sbs*sizeof(block_q6_K) % 8 == 0,
+                  "mapping assumes the generic vdr 2 block step");
+
+    __shared__ uint2 sm[tot];
+    const int tid  = warp_size*threadIdx.y + threadIdx.x;
+    const int row0 = rows*blockIdx.x;
+    const int kbx_local = 2*threadIdx.y + (threadIdx.x/(qi/vdr));    // this thread's superblock within a chunk
+    const int iqs       = vdr*(threadIdx.x % (qi/vdr));              // and its first quant, as in stock
+
+    uint2 g[per];
+    auto load = [&](const int c) {
+        // the last chunk is 4 superblocks wide when ne00/QK_K % 8 == 4, which is still 8-byte aligned
+        const int ch_c = min(sbs, blocks_per_row_x - c*sbs) * (int) sizeof(block_q6_K)/8;
+#pragma unroll
+        for (int j = 0; j < per; ++j) {
+            const int idx = tid + nwarps*warp_size*j;
+            if (idx < tot && (idx % ch) < ch_c) {
+                g[j] = __ldg((const uint2 *) (vx + (int64_t) (row0 + idx/ch)*row_bytes) + c*ch + idx % ch);
+            }
+        }
+    };
+    load(0);
+
+    float tmp[ncols_dst][rows] = {{ 0.0f }};
+    for (int c = 0; c < nchunks; ++c) {
+        if (c > 0) {
+            __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < per; ++j) {
+            const int idx = tid + nwarps*warp_size*j;
+            if (idx < tot) {
+                sm[idx] = g[j];
+            }
+        }
+        __syncthreads();
+        if (c + 1 < nchunks) {
+            load(c + 1);
+        }
+        const int kbx = c*sbs + kbx_local;
+        if (kbx < blocks_per_row_x) {
+            const int kby = kbx * (QK_K/QK8_1);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows; ++i) {
+                    tmp[j][i] += vec_dot_q6_K_q8_1((const char *) (sm + i*ch), &y[j*stride_col_y + kby], kbx_local, iqs);
+                }
+            }
+        }
+    }
+
+    __shared__ float tmp_shared[nwarps-1][ncols_dst][rows][warp_size];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < rows; ++i) {
+                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+        for (int i = 0; i < rows; ++i) {
+#pragma unroll
+            for (int l = 0; l < nwarps-1; ++l) {
+                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+            }
+            tmp[j][i] = warp_reduce_sum<warp_size>(tmp[j][i]);
+            if (threadIdx.x == i && uint32_t(row0 + i) < (uint32_t) stride_col_dst) {
+                dst[j*stride_col_dst + row0 + i] = tmp[j][i];
+            }
+        }
+    }
+}
+
+// Returns false if the case is not supported and the caller should use stock MMVQ.
+static bool mul_mat_vec_q6_K_staged_try(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion, const char * src1_q8_1, const int64_t stride_col_y, const int64_t stride_col_dst,
+        cudaStream_t stream) {
+    static const bool enabled = (getenv("GGML_CUDA_P60_MMVQ") == nullptr || atoi(getenv("GGML_CUDA_P60_MMVQ")) != 0) &&
+        (getenv("GGML_CUDA_P60_Q6_STAGED") == nullptr || atoi(getenv("GGML_CUDA_P60_Q6_STAGED")) != 0);
+    if (!enabled || src0->type != GGML_TYPE_Q6_K || ids != nullptr) {
+        return false;
+    }
+    if (fusion && (fusion->gate || fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale)) {
+        return false;
+    }
+    const int64_t ncols = src1->ne[1];
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_DP4A || get_device_table_id(cc) != MMVQ_PARAMETERS_GENERIC ||
+            ncols < 1 || ncols > 3 || calc_nwarps(GGML_TYPE_Q6_K, ncols, MMVQ_PARAMETERS_GENERIC) != 4 ||
+            calc_rows_per_block(GGML_TYPE_Q6_K, ncols, MMVQ_PARAMETERS_GENERIC) != 4) {
+        return false;
+    }
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1];
+    // ne00 a multiple of 1024 keeps every chunk 8-byte aligned (8 or 4 superblocks, never 2)
+    if (ne00 % (4*QK_K) != 0 || ne01 % 4 != 0 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[1] != ncols || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            src0->nb[1] != (size_t) ne00/QK_K*sizeof(block_q6_K) || ((uintptr_t) src0->data) % 8 != 0 ||
+            dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int blocks_per_row_x = (int) (ne00/QK_K);
+    const dim3 grid(ne01/4), block(WARP_SIZE, 4);
+    const int nchunks = (blocks_per_row_x + 7)/8;
+    const char * vx = (const char *) src0->data;
+    const block_q8_1 * y = (const block_q8_1 *) src1_q8_1;
+    float * d = (float *) dst->data;
+    switch (ncols) {
+        case 1: mul_mat_vec_q6_K_staged<1><<<grid, block, 0, stream>>>(vx, y, d, src0->nb[1], nchunks, blocks_per_row_x, stride_col_y, stride_col_dst); break;
+        case 2: mul_mat_vec_q6_K_staged<2><<<grid, block, 0, stream>>>(vx, y, d, src0->nb[1], nchunks, blocks_per_row_x, stride_col_y, stride_col_dst); break;
+        default: mul_mat_vec_q6_K_staged<3><<<grid, block, 0, stream>>>(vx, y, d, src0->nb[1], nchunks, blocks_per_row_x, stride_col_y, stride_col_dst); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    // the adopted body quantizes F32 activations only; a BF16 src1 (v1.1.1, #32533) stays on
+    // upstream's path, which quantizes it with the type_src1 the body does not carry
+    if (src1->type == GGML_TYPE_F32 && ggml_cuda_mmvq_p100_body_enabled()) {
+        ggml_cuda_mul_mat_vec_q_p100(ctx, src0, src1, ids, dst, fusion);
+        return;
+    }
+
+    // GGML_CUDA_P60_EXACT: run a multi-token MUL_MAT_ID one token at a time, so each token is bit-identical to decode.
+    // The multi-token MoE kernel uses one warp per token and sums K in another order for some types.
+    if (ids && dst->ne[2] > 1 && ctx.p60_exact) {
+        for (int64_t t = 0; t < dst->ne[2]; t++) {
+            ggml_tensor s1 = *src1; s1.ne[2] = 1; s1.data = (char *) src1->data + t*src1->nb[2];
+            ggml_tensor id = *ids;  id.ne[1] = 1; id.data = (char *) ids->data  + t*ids->nb[1];
+            ggml_tensor d  = *dst;  d.ne[2]  = 1; d.data  = (char *) dst->data  + t*dst->nb[2];
+            ggml_cuda_mul_mat_vec_q(ctx, src0, &s1, &id, &d, fusion);
+        }
+        return;
+    }
+    // Same for dense: the generic table uses 4 warps for 1-4 columns but 2 warps for 5-8, so split into chunks of 4.
+    if (!ids && dst->ne[1] > 4 && dst->ne[2] == 1 && dst->ne[3] == 1 && ctx.p60_exact) {
+        for (int64_t c0 = 0; c0 < dst->ne[1]; c0 += 4) {
+            ggml_tensor s1 = *src1; s1.ne[1] = std::min<int64_t>(4, dst->ne[1] - c0); s1.data = (char *) src1->data + c0*src1->nb[1];
+            ggml_tensor d  = *dst;  d.ne[1]  = s1.ne[1];                              d.data  = (char *) dst->data  + c0*dst->nb[1];
+            ggml_cuda_mul_mat_vec_q(ctx, src0, &s1, nullptr, &d, fusion);
+        }
+        return;
+    }
+
+    if (ggml_cuda_mmvq_p60(ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -1566,7 +2026,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(!ids || ne12 <= ggml_cuda_mmvq_mmid_cap());
 
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
@@ -1641,13 +2101,85 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+    // sm_60 has no DP4A but full-rate HFMA2, so for Q4_1 a dedicated kernel that expands the
+    // nibbles to half2 with LOP3 magic constants beats the generic path.
+    if (ggml_cuda_mmvq_f16_sm60_supported(src0, src1, ids, dst, fusion)) {
+        ggml_cuda_mmvq_f16_sm60(ctx, src0, src1, dst);
+        return;
+    }
+
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    ggml_cuda_pool_alloc<char> src1_q8_1_scoped(ctx.pool());
+    char * src1_q8_1_d = nullptr;
     {
+        const size_t  q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+
+        // The key includes src1->data, not just the tensor pointer: ggml_cuda_mul_mat_id's
+        // sorted-gather path declares its ggml_tensor inside the per-expert loop, so every expert
+        // reuses the same stack address while data advances.  Without the data check, two experts
+        // with the same token count key-match and the second silently reuses the first one's
+        // activations.
+        //
+        // The gate and up matmuls of an FFN share src1, and quantize_row_q8_1_cuda
+        // ignores src0->type, so the second quantization is bit-for-bit the first one.  Reuse it
+        // when the stream matches too -- a buffer written on another stream would need an event.
+        // The cache buffer is shared, so it may only be written on the stream that owns it for
+        // this graph.  When a second stream runs concurrently, fall back to upstream's per-call
+        // pool allocation, which is scoped and therefore leaves the pool's LIFO order intact.
+        const bool cacheable = ctx.q8_1_cache_stream == nullptr || ctx.q8_1_cache_stream == stream;
+
+        const bool hit = cacheable &&
+                         ctx.q8_1_cache_mem != nullptr &&
+                         ctx.q8_1_cache_src1   == src1 &&
+                         ctx.q8_1_cache_data   == src1->data &&
+                         ctx.q8_1_cache_stream == stream &&
+                         ctx.q8_1_cache_size   == q8_1_size &&
+                         ctx.q8_1_cache_s[0]   == ne10_padded &&
+                         ctx.q8_1_cache_s[1]   == s11 &&
+                         ctx.q8_1_cache_s[2]   == s12 &&
+                         ctx.q8_1_cache_s[3]   == s13;
+
+        // A contiguous view of a contiguous cached tensor at the same address quantizes to the same bytes
+        // (MUL_MAT_ID reads a norm output through a reshape).
+        const bool hit_view = !hit && cacheable &&
+                         ctx.q8_1_cache_mem != nullptr &&
+                         src1->view_src != nullptr &&
+                         ctx.q8_1_cache_src1   == src1->view_src &&
+                         ctx.q8_1_cache_data   == src1->data &&
+                         ctx.q8_1_cache_stream == stream &&
+                         ctx.q8_1_cache_size   == q8_1_size &&
+                         ctx.q8_1_cache_s[0]   == ne10_padded && ne10_padded == ne10 &&
+                         ggml_is_contiguous(src1) && ggml_is_contiguous(src1->view_src);
+
+        if (hit || hit_view) {
+            src1_q8_1_d = ctx.q8_1_cache_mem;
+        } else if (!cacheable) {
+            src1_q8_1_d = src1_q8_1_scoped.alloc(q8_1_size);
+
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        } else {
+            if (q8_1_size > ctx.q8_1_cache_cap) {
+                ctx.q8_1_cache_free();
+                ggml_cuda_set_device(ctx.device);
+                CUDA_CHECK(cudaMalloc((void **) &ctx.q8_1_cache_mem, q8_1_size));
+                ctx.q8_1_cache_cap = q8_1_size;
+            }
+            src1_q8_1_d = ctx.q8_1_cache_mem;
+
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+
+            ctx.q8_1_cache_src1   = src1;
+            ctx.q8_1_cache_data   = src1->data;
+            ctx.q8_1_cache_stream = stream;
+            ctx.q8_1_cache_size   = q8_1_size;
+            ctx.q8_1_cache_s[0]   = ne10_padded;
+            ctx.q8_1_cache_s[1]   = s11;
+            ctx.q8_1_cache_s[2]   = s12;
+            ctx.q8_1_cache_s[3]   = s13;
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1672,8 +2204,16 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    if (mul_mat_vec_q8_0_staged_try(src0, src1, ids, dst, fusion, src1_q8_1_d, stream)) {
+        return;
+    }
+
+    if (mul_mat_vec_q6_K_staged_try(src0, src1, ids, dst, fusion, src1_q8_1_d, stride_col_y, stride_col_dst, stream)) {
+        return;
+    }
+
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
@@ -1684,6 +2224,11 @@ void ggml_cuda_op_mul_mat_vec_q(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream) {
+    if (ggml_cuda_mmvq_p100_body_enabled()) {
+        ggml_cuda_op_mul_mat_vec_q_p100(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, src1_ddq_i, dst_dd_i,
+            row_low, row_high, src1_ncols, src1_padded_row_size, stream);
+        return;
+    }
 
     const int64_t ne00 = src0->ne[0];
     const int64_t row_diff = row_high - row_low;

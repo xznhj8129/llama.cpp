@@ -317,6 +317,492 @@ static void top_k_argsort_cuda(
     }
 }
 
+#if !defined(GGML_USE_HIP)
+
+// Partial selection for small k, obtaining the k largest elements without a full sort.
+// CUDA only: __shfl_xor_sync below takes cub's 3-argument form, but the HIP vendor header
+// (ggml-cuda/vendors/hip.h) maps it to a 4-argument macro, so this fails to compile under
+// GGML_USE_HIP.  The kernels also assume a 32-lane warp throughout (CUDA_TOP_K_WARPS,
+// threadIdx.x & 31 / >> 5, e*32), which does not hold on AMD's 64-lane wavefronts even once
+// the call compiles.  HIP keeps using upstream's own fallback (top_k_radix_cuda above, or the
+// full sort) unconditionally -- see the #if !defined(GGML_USE_HIP) guard around this block.
+//
+// Comparisons use the same monotonic uint32 mapping cub uses, not float, and break ties toward
+// the smaller index (cub's radix sort is stable, so the original order -- ascending index -- is
+// preserved).  That reproduces the radix sort's ordering down to signed zeros and NaNs, so the
+// replacement is bit-identical.
+#define CUDA_TOP_K_BLOCK      256
+#define CUDA_TOP_K_WARPS      (CUDA_TOP_K_BLOCK/32)
+#define CUDA_TOP_K_MAX_K      16
+#define CUDA_TOP_K_MAX_BLOCKS 128
+#define CUDA_TOP_K_MIN_NCOLS  4096
+#define CUDA_TOP_K_MAX_ELEMS  16
+// Candidates held by one lane during the in-block merge (= ceil(WARPS*MAX_K / 32))
+#define CUDA_TOP_K_MERGE      ((CUDA_TOP_K_WARPS*CUDA_TOP_K_MAX_K + 31)/32)
+
+// Map a float to an order-preserving unsigned integer.  This is the mapping cub's radix sort uses
+// internally, so signed zeros and NaNs order the same way.
+static __device__ __forceinline__ uint32_t top_k_key(const float v) {
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// Pack the key into the high 32 bits and ~idx into the low 32.  A plain unsigned comparison then
+// yields "key descending, index ascending" -- the same order as cub's stable radix sort -- and
+// every comparison branch disappears.  For idx >= 0 the top bit of ~idx is always set, so a
+// packed value of 0 can only mean "no candidate".
+// Measured 2x faster than shuffling two 32-bit values and comparing with branches
+// (stage 1: 22.5 -> 11.3 us).
+static __device__ __forceinline__ uint64_t top_k_pack(const uint32_t k32, const int i32) {
+    return ((uint64_t) k32 << 32) | (uint32_t) ~(uint32_t) i32;
+}
+
+// Broadcast the warp maximum to every lane.  Avoiding __syncthreads is the point: doing the same
+// thing with a block-wide tree reduction makes the k rounds of barriers the bottleneck
+// (70.9 us against 20.6 us at k = 10).
+static __device__ __forceinline__ void top_k_warp_max(uint64_t & p) {
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+        const uint64_t o = __shfl_xor_sync(0xffffffffu, p, s);
+        p = o > p ? o : p;
+    }
+}
+
+// Stage 1: each warp produces the top k of its own share, and warp 0 merges them within the block.
+// The share stays in registers, so the k rounds never re-read memory.
+template <int ELEMS>
+static __global__ void __launch_bounds__(CUDA_TOP_K_BLOCK)
+    k_top_k_stage1(const float * __restrict__ x, uint64_t * __restrict__ out,
+                   const int ncols, const int k) {
+    __shared__ uint64_t sp[CUDA_TOP_K_WARPS*CUDA_TOP_K_MAX_K];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    const float * row   = x + (int64_t) blockIdx.y*ncols;
+    const int     wbase = blockIdx.x*(CUDA_TOP_K_BLOCK*ELEMS) + warp*(32*ELEMS);
+
+    uint64_t p[ELEMS];
+#pragma unroll
+    for (int e = 0; e < ELEMS; ++e) {
+        const int i = wbase + e*32 + lane;
+        p[e] = i < ncols ? top_k_pack(top_k_key(row[i]), i) : 0ull;
+    }
+
+    for (int r = 0; r < k; ++r) {
+        uint64_t b = 0;
+#pragma unroll
+        for (int e = 0; e < ELEMS; ++e) { b = p[e] > b ? p[e] : b; }
+        top_k_warp_max(b);
+        if (lane == 0) {
+            sp[warp*k + r] = b;
+        }
+        // Remove the selected element from this lane's share (indices are unique within a row, so
+        // at most one matches)
+#pragma unroll
+        for (int e = 0; e < ELEMS; ++e) { if (p[e] == b) { p[e] = 0ull; } }
+    }
+    __syncthreads();
+
+    if (warp != 0) {
+        return;
+    }
+    const int M = CUDA_TOP_K_WARPS*k;
+    uint64_t c[CUDA_TOP_K_MERGE];
+#pragma unroll
+    for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) {
+        const int i = e*32 + lane;
+        c[e] = i < M ? sp[i] : 0ull;
+    }
+    uint64_t * o = out + ((int64_t) blockIdx.y*gridDim.x + blockIdx.x)*k;
+    for (int r = 0; r < k; ++r) {
+        uint64_t b = 0;
+#pragma unroll
+        for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) { b = c[e] > b ? c[e] : b; }
+        top_k_warp_max(b);
+        if (lane == 0) {
+            o[r] = b;
+        }
+#pragma unroll
+        for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) { if (c[e] == b) { c[e] = 0ull; } }
+    }
+}
+
+// Stage 2: reduce stage 1's candidates (blocks x k of them) to the final top k.
+// The candidates have distinct indices within a row, since stage 1's blocks partition the row.
+template <int ELEMS>
+static __global__ void __launch_bounds__(CUDA_TOP_K_BLOCK)
+    k_top_k_stage2(const uint64_t * __restrict__ in, int * __restrict__ dst,
+                   const int ncand, const int k) {
+    __shared__ uint64_t sp[CUDA_TOP_K_WARPS*CUDA_TOP_K_MAX_K];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    const uint64_t * cp = in + (int64_t) blockIdx.y*ncand;
+
+    uint64_t p[ELEMS];
+#pragma unroll
+    for (int e = 0; e < ELEMS; ++e) {
+        const int i = warp*(32*ELEMS) + e*32 + lane;
+        p[e] = i < ncand ? cp[i] : 0ull;
+    }
+
+    for (int r = 0; r < k; ++r) {
+        uint64_t b = 0;
+#pragma unroll
+        for (int e = 0; e < ELEMS; ++e) { b = p[e] > b ? p[e] : b; }
+        top_k_warp_max(b);
+        if (lane == 0) {
+            sp[warp*k + r] = b;
+        }
+#pragma unroll
+        for (int e = 0; e < ELEMS; ++e) { if (p[e] == b) { p[e] = 0ull; } }
+    }
+    __syncthreads();
+
+    if (warp != 0) {
+        return;
+    }
+    const int M = CUDA_TOP_K_WARPS*k;
+    uint64_t c[CUDA_TOP_K_MERGE];
+#pragma unroll
+    for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) {
+        const int i = e*32 + lane;
+        c[e] = i < M ? sp[i] : 0ull;
+    }
+    int * out = dst + (int64_t) blockIdx.y*k;
+    for (int r = 0; r < k; ++r) {
+        uint64_t b = 0;
+#pragma unroll
+        for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) { b = c[e] > b ? c[e] : b; }
+        top_k_warp_max(b);
+        if (lane == 0) {
+            out[r] = (int) ~(uint32_t) b;
+        }
+#pragma unroll
+        for (int e = 0; e < CUDA_TOP_K_MERGE; ++e) { if (c[e] == b) { c[e] = 0ull; } }
+    }
+}
+
+// Radix select for large k.  The full segmented sort the CUB path falls back to is wasted work
+// when only k of ncols indices are wanted: at ncols = 40544, k = 2051 it costs 133 us against
+// the 162 KB the row actually occupies.
+//
+// Elements are compared as the 64-bit pack (ordered_key << 32) | ~idx, so a plain unsigned
+// descending order reproduces the stable sort's "key descending, index ascending" exactly, and
+// every pack in a row is distinct.  The k-th largest pack is therefore resolved to a single
+// element and no tie handling is left over.
+//
+// The output is index-ascending, not value-descending like the sort this replaces.  Consumers that
+// gather in top_k order see a different permutation, so the env var is the precondition: a gather
+// built on ascending indices is reproducible, an atomic-order one is not.
+#define CUDA_TOP_K_SEL_BITS   8
+#define CUDA_TOP_K_SEL_BINS   (1 << CUDA_TOP_K_SEL_BITS)
+#define CUDA_TOP_K_SEL_BLOCK  CUDA_TOP_K_SEL_BINS
+#define CUDA_TOP_K_SEL_MAXBPR 64
+
+struct top_k_sel_state {
+    uint64_t prefix;
+    uint64_t mask;
+    int      rank;
+};
+
+static __device__ __forceinline__ uint64_t top_k_sel_pack(const float v, const int i) {
+    const uint32_t b = __float_as_uint(v);
+    const uint32_t k = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return ((uint64_t) k << 32) | (uint32_t) ~(uint32_t) i;
+}
+
+static __global__ void k_top_k_sel_init(top_k_sel_state * states, const int nrows, const int k,
+                                        const uint64_t prefix0, const uint64_t mask0) {
+    const int row = blockIdx.x*blockDim.x + threadIdx.x;
+    if (row < nrows) {
+        states[row] = { prefix0, mask0, k };
+    }
+}
+
+static __global__ void __launch_bounds__(CUDA_TOP_K_SEL_BLOCK)
+    k_top_k_sel_hist(const float * __restrict__ x, const top_k_sel_state * __restrict__ states,
+                     int * __restrict__ hist, const int ncols, const int bpr, const int shift) {
+    __shared__ int h[CUDA_TOP_K_SEL_BINS];
+
+    const int row = blockIdx.x / bpr;
+    const int rb  = blockIdx.x % bpr;
+    const int tid = threadIdx.x;
+
+    h[tid] = 0;
+    __syncthreads();
+
+    const top_k_sel_state st  = states[row];
+    const float *         src = x + (int64_t) row*ncols;
+
+    for (int col = rb*CUDA_TOP_K_SEL_BLOCK + tid; col < ncols; col += bpr*CUDA_TOP_K_SEL_BLOCK) {
+        const uint64_t p = top_k_sel_pack(src[col], col);
+        if ((p & st.mask) == st.prefix) {
+            atomicAdd(&h[(int) ((p >> shift) & (CUDA_TOP_K_SEL_BINS - 1))], 1);
+        }
+    }
+    __syncthreads();
+
+    hist[((int64_t) row*bpr + rb)*CUDA_TOP_K_SEL_BINS + tid] = h[tid];
+}
+
+static __global__ void __launch_bounds__(CUDA_TOP_K_SEL_BLOCK)
+    k_top_k_sel_scan(const int * __restrict__ hist, top_k_sel_state * __restrict__ states,
+                     const int bpr, const int shift) {
+    __shared__ int h[CUDA_TOP_K_SEL_BINS];
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    int c = 0;
+    for (int rb = 0; rb < bpr; ++rb) {
+        c += hist[((int64_t) row*bpr + rb)*CUDA_TOP_K_SEL_BINS + tid];
+    }
+    h[tid] = c;
+    __syncthreads();
+
+    // inclusive suffix sum: h[b] becomes the population of every bin at or above b
+    for (int s = 1; s < CUDA_TOP_K_SEL_BINS; s <<= 1) {
+        const int up = tid + s < CUDA_TOP_K_SEL_BINS ? h[tid + s] : 0;
+        __syncthreads();
+        h[tid] += up;
+        __syncthreads();
+    }
+
+    const int rank = states[row].rank;
+    __syncthreads();
+
+    // the winning bin is the lowest whose suffix still reaches rank
+    if (h[tid] >= rank && (tid + 1 == CUDA_TOP_K_SEL_BINS || h[tid + 1] < rank)) {
+        top_k_sel_state st = states[row];
+        st.rank    = rank - (tid + 1 == CUDA_TOP_K_SEL_BINS ? 0 : h[tid + 1]);
+        st.prefix |= (uint64_t) (uint32_t) tid << shift;
+        st.mask   |= (uint64_t) (CUDA_TOP_K_SEL_BINS - 1) << shift;
+        states[row] = st;
+    }
+}
+
+static __global__ void __launch_bounds__(CUDA_TOP_K_SEL_BLOCK)
+    k_top_k_sel_count(const float * __restrict__ x, const top_k_sel_state * __restrict__ states,
+                      int * __restrict__ cnt, const int ncols, const int chunk, const int bpr) {
+    __shared__ int s[CUDA_TOP_K_SEL_BLOCK];
+
+    const int row = blockIdx.x / bpr;
+    const int cb  = blockIdx.x % bpr;
+    const int tid = threadIdx.x;
+
+    const uint64_t cut = states[row].prefix;
+    const float *  src = x + (int64_t) row*ncols;
+    const int      beg = cb*chunk;
+    const int      end = min(beg + chunk, ncols);
+
+    int c = 0;
+    for (int col = beg + tid; col < end; col += CUDA_TOP_K_SEL_BLOCK) {
+        c += top_k_sel_pack(src[col], col) >= cut;
+    }
+    s[tid] = c;
+    __syncthreads();
+
+    for (int o = CUDA_TOP_K_SEL_BLOCK/2; o > 0; o >>= 1) {
+        if (tid < o) {
+            s[tid] += s[tid + o];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        cnt[(int64_t) row*bpr + cb] = s[0];
+    }
+}
+
+static __global__ void __launch_bounds__(CUDA_TOP_K_SEL_MAXBPR)
+    k_top_k_sel_base(int * __restrict__ cnt, const int bpr) {
+    __shared__ int s[CUDA_TOP_K_SEL_MAXBPR];
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int own = tid < bpr ? cnt[(int64_t) row*bpr + tid] : 0;
+
+    s[tid] = own;
+    __syncthreads();
+    for (int o = 1; o < CUDA_TOP_K_SEL_MAXBPR; o <<= 1) {
+        const int v = tid >= o ? s[tid - o] : 0;
+        __syncthreads();
+        s[tid] += v;
+        __syncthreads();
+    }
+    if (tid < bpr) {
+        cnt[(int64_t) row*bpr + tid] = s[tid] - own;
+    }
+}
+
+// Chunks are contiguous and each one writes at its own scanned base, so the k indices come out in
+// ascending order whatever the block schedule is.
+static __global__ void __launch_bounds__(CUDA_TOP_K_SEL_BLOCK)
+    k_top_k_sel_write(const float * __restrict__ x, int * __restrict__ dst,
+                      const top_k_sel_state * __restrict__ states, const int * __restrict__ base,
+                      const int ncols, const int k, const int chunk, const int bpr) {
+    __shared__ int s[CUDA_TOP_K_SEL_BLOCK];
+
+    const int row = blockIdx.x / bpr;
+    const int cb  = blockIdx.x % bpr;
+    const int tid = threadIdx.x;
+
+    const uint64_t cut = states[row].prefix;
+    const float *  src = x + (int64_t) row*ncols;
+    int *          out = dst + (int64_t) row*k;
+    const int      beg = cb*chunk;
+    const int      end = min(beg + chunk, ncols);
+
+    int run = base[(int64_t) row*bpr + cb];
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    for (int c0 = beg; c0 < end; c0 += CUDA_TOP_K_SEL_BLOCK) {
+        const int      col = c0 + tid;
+        const bool     f   = col < end && top_k_sel_pack(src[col], col) >= cut;
+        const uint32_t m   = __ballot_sync(0xffffffffu, f);
+
+        if (lane == 0) {
+            s[warp] = __popc(m);
+        }
+        __syncthreads();
+
+        int wbase = 0;
+        for (int w = 0; w < warp; ++w) {
+            wbase += s[w];
+        }
+        if (f) {
+            out[run + wbase + __popc(m & ((1u << lane) - 1))] = col;
+        }
+
+        int total = 0;
+        for (int w = 0; w < CUDA_TOP_K_SEL_BLOCK/32; ++w) {
+            total += s[w];
+        }
+        __syncthreads();
+        run += total;
+    }
+}
+
+static bool top_k_select_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
+                              const int ncols, const int nrows, const int k, cudaStream_t stream) {
+    static const bool enabled = getenv("GGML_CUDA_TOP_K_SELECT") != nullptr &&
+                                std::atoi(getenv("GGML_CUDA_TOP_K_SELECT"));
+    if (!enabled || k < 1 || k >= ncols || ncols < CUDA_TOP_K_MIN_NCOLS || nrows < 1) {
+        return false;
+    }
+
+    // ~idx is constant in every byte above the highest index bit, so those rounds are settled up front
+    uint64_t prefix0 = 0;
+    uint64_t mask0   = 0;
+    for (int shift = 0; shift < 32; shift += CUDA_TOP_K_SEL_BITS) {
+        if (((uint32_t) (ncols - 1) >> shift) != 0) {
+            continue;
+        }
+        prefix0 |= (uint64_t) (CUDA_TOP_K_SEL_BINS - 1) << shift;
+        mask0   |= (uint64_t) (CUDA_TOP_K_SEL_BINS - 1) << shift;
+    }
+
+    const int bpr = std::min((ncols + CUDA_TOP_K_SEL_BLOCK - 1) / CUDA_TOP_K_SEL_BLOCK,
+                             CUDA_TOP_K_SEL_MAXBPR);
+
+    ggml_cuda_pool_alloc<top_k_sel_state> states_alloc(pool, nrows);
+    ggml_cuda_pool_alloc<int>             hist_alloc(pool, (size_t) nrows*bpr*CUDA_TOP_K_SEL_BINS);
+
+    top_k_sel_state * states = states_alloc.get();
+    int *             hist   = hist_alloc.get();
+
+    k_top_k_sel_init<<<(nrows + 255)/256, 256, 0, stream>>>(states, nrows, k, prefix0, mask0);
+
+    const dim3 grid(bpr*nrows);
+    for (int shift = 64 - CUDA_TOP_K_SEL_BITS; shift >= 0; shift -= CUDA_TOP_K_SEL_BITS) {
+        if (((mask0 >> shift) & (CUDA_TOP_K_SEL_BINS - 1)) == CUDA_TOP_K_SEL_BINS - 1) {
+            continue;
+        }
+        k_top_k_sel_hist<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, states, hist, ncols, bpr, shift);
+        k_top_k_sel_scan<<<nrows, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(hist, states, bpr, shift);
+    }
+    const int chunk = (ncols + bpr - 1) / bpr;
+    int * cnt = hist;   // the histogram buffer is free once the passes are done
+
+    k_top_k_sel_count<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, states, cnt, ncols, chunk, bpr);
+    k_top_k_sel_base<<<nrows, CUDA_TOP_K_SEL_MAXBPR, 0, stream>>>(cnt, bpr);
+    k_top_k_sel_write<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, dst, states, cnt, ncols, k, chunk, bpr);
+
+    return true;
+}
+
+static bool top_k_partial_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
+                               const int ncols, const int nrows, const int k, cudaStream_t stream) {
+    static const bool disable = getenv("GGML_CUDA_DISABLE_TOP_K_PARTIAL") != nullptr &&
+                                std::atoi(getenv("GGML_CUDA_DISABLE_TOP_K_PARTIAL"));
+    if (disable || k < 1 || k > CUDA_TOP_K_MAX_K || ncols < CUDA_TOP_K_MIN_NCOLS || nrows < 1) {
+        return false;
+    }
+
+    // Give each thread a larger share to keep the block count down: candidates = blocks x k, so
+    // too many blocks makes stage 2 expensive
+    int elems = 1;
+    while (elems < CUDA_TOP_K_MAX_ELEMS &&
+           (int64_t) ncols > (int64_t) CUDA_TOP_K_BLOCK*elems*CUDA_TOP_K_MAX_BLOCKS) {
+        elems *= 2;
+    }
+    if ((int64_t) ncols > (int64_t) CUDA_TOP_K_BLOCK*elems*CUDA_TOP_K_MAX_BLOCKS) {
+        return false;   // leave anything larger to the existing sort
+    }
+
+    const int stripe = CUDA_TOP_K_BLOCK*elems;
+    const int nb     = (ncols + stripe - 1) / stripe;
+    const int ncand  = nb*k;
+
+    int elems2 = 1;
+    while (elems2 < CUDA_TOP_K_MAX_ELEMS && ncand > CUDA_TOP_K_BLOCK*elems2) {
+        elems2 *= 2;
+    }
+    if (ncand > CUDA_TOP_K_BLOCK*elems2) {
+        return false;
+    }
+
+    ggml_cuda_pool_alloc<uint64_t> cand_alloc(pool, (size_t) ncand*nrows);
+
+    const dim3 g1(nb, nrows, 1);
+    const dim3 g2(1,  nrows, 1);
+
+#define CUDA_TOP_K_LAUNCH1(E)                                                                    \
+    case E: k_top_k_stage1<E><<<g1, CUDA_TOP_K_BLOCK, 0, stream>>>(                              \
+                src, cand_alloc.get(), ncols, k); break
+    switch (elems) {
+        CUDA_TOP_K_LAUNCH1(1);
+        CUDA_TOP_K_LAUNCH1(2);
+        CUDA_TOP_K_LAUNCH1(4);
+        CUDA_TOP_K_LAUNCH1(8);
+        CUDA_TOP_K_LAUNCH1(16);
+        default: return false;
+    }
+#undef CUDA_TOP_K_LAUNCH1
+
+#define CUDA_TOP_K_LAUNCH2(E)                                                                    \
+    case E: k_top_k_stage2<E><<<g2, CUDA_TOP_K_BLOCK, 0, stream>>>(                              \
+                cand_alloc.get(), dst, ncand, k); break
+    switch (elems2) {
+        CUDA_TOP_K_LAUNCH2(1);
+        CUDA_TOP_K_LAUNCH2(2);
+        CUDA_TOP_K_LAUNCH2(4);
+        CUDA_TOP_K_LAUNCH2(8);
+        CUDA_TOP_K_LAUNCH2(16);
+        default: return false;
+    }
+#undef CUDA_TOP_K_LAUNCH2
+
+    return true;
+}
+
+#endif // !defined(GGML_USE_HIP)
+
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -332,6 +818,23 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+#if !defined(GGML_USE_HIP) && !defined(CUB_TOP_K_AVAILABLE)
+    // Without cub::DeviceTopK, CUDA builds otherwise fall through to "full sort, take the
+    // first k" below.  This guard runs before that, so the 172 us -> low tens of us
+    // (n = 151936, k = 10) measurement is CUDA-only; HIP builds never take this path (see
+    // the #if !defined(GGML_USE_HIP) around top_k_partial_cuda's definition above for why)
+    // and keep using upstream's own fallback (radix top-k above ncols = 1024, full sort at
+    // or under it).
+    if (ncols <= INT_MAX && nrows <= INT_MAX && k <= INT_MAX &&
+        top_k_partial_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream)) {
+        return;
+    }
+    if (ncols <= INT_MAX && nrows <= INT_MAX && k <= INT_MAX &&
+        top_k_select_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream)) {
+        return;
+    }
+#endif  // !defined(GGML_USE_HIP) && !defined(CUB_TOP_K_AVAILABLE)
 
     const int device = ggml_cuda_get_device();
 

@@ -397,6 +397,16 @@ extern "C" {
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
+    // Device memory the scheduler may borrow to upload offloaded weights ahead of use, in graphs that
+    // do not reference it. The epoch changes whenever the first *extent bytes may have been overwritten.
+    GGML_API void                 ggml_backend_sched_set_staging_area(ggml_backend_buffer_t buffer, size_t size);
+    GGML_API uint64_t             ggml_backend_sched_staging_epoch(size_t * extent);
+    // waits for the uploads that moved the epoch, which run outside any graph
+    GGML_API void                 ggml_backend_sched_staging_synchronize(void);
+    // drops the registration if it still names this buffer
+    GGML_API void                 ggml_backend_sched_clear_staging_area(ggml_backend_buffer_t buffer);
+
+
     //
     // Meta backend
     //

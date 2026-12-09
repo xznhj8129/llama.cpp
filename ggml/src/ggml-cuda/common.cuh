@@ -333,6 +333,16 @@ static const char * cu_get_error_str(CUresult err) {
 #define FLASH_ATTN_AVAILABLE
 #endif // !defined(GGML_CUDA_NO_FA) && !(defined(GGML_USE_MUSA) && __MUSA_ARCH__ < 220)
 
+// GGML_CUDA_P60_INVAR=1: single-token decode runs the multi-token (MTP verify) persistent kernels with T = 1, so a token
+// gets bit-identical results whether it is decoded alone or verified in a batch of up to 6
+static inline bool ggml_cuda_p60_invar() {
+    static const bool on = getenv("GGML_CUDA_P60_INVAR") != nullptr && atoi(getenv("GGML_CUDA_P60_INVAR")) != 0;
+    return on;
+}
+
+// op_params[15] of MUL_MAT / MUL_MAT_ID set by llama under GGML_CUDA_P60_EXACT for generation steps (decode, MTP verify)
+#define GGML_CUDA_P60_EXACT_TAG 0x50363045
+
 static bool fp16_available(const int cc) {
     return ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_PASCAL ||
         (GGML_CUDA_CC_IS_MTHREADS(cc) && cc >= GGML_CUDA_CC_PH1);
@@ -842,9 +852,21 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     return __dp4a(a, b, c);
 #else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
+#if __CUDA_ARCH__ >= 600
+    // sm_60 (GP100) has no DP4A. PTX vmad (scalar MAC with byte selectors) avoids the
+    // byte extraction (BFE/SHR), cutting dot4 from ~15 to ~6.75 SASS instructions.
+    int r = c;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
+    return r;
+#else
     const int8_t * a8 = (const int8_t *) &a;
     const int8_t * b8 = (const int8_t *) &b;
     return c + a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
+#endif
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
 
 #endif // defined(GGML_USE_HIP)
@@ -1440,9 +1462,137 @@ struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
 struct ggml_backend_cuda_context {
+    bool p60_exact = false; // current graph is a tagged generation step: keep each token bit-identical to decode
+
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+
+    // Single-slot cache of a matvec's q8_1-quantized activation, so that the second
+    // matmul of a gate/up pair does not redo the identical quantization.  The key is cleared at
+    // the top of every graph compute because it holds a tensor pointer, which a later graph may
+    // reuse; the buffer itself is kept.
+    //
+    // The buffer is a plain device allocation, NOT a pool one.  The pool is a stack allocator that
+    // asserts every free is the top of the stack, so holding a pool allocation across calls breaks
+    // it whenever a caller allocates before mul_mat_vec_q and frees after -- which is exactly what
+    // ggml_cuda_mul_mat_id's sorted-gather path does.  It grows and is never shrunk, so after
+    // warmup there are no allocations at all.
+    char *              q8_1_cache_mem    = nullptr;
+    size_t              q8_1_cache_cap    = 0;
+    const ggml_tensor * q8_1_cache_src1   = nullptr;
+    const void *        q8_1_cache_data   = nullptr;
+    cudaStream_t        q8_1_cache_stream = nullptr;
+    size_t              q8_1_cache_size   = 0;
+    int64_t             q8_1_cache_s[4]   = { 0, 0, 0, 0 };
+
+    // A GET_ROWS whose execution was deferred so it can be folded into its consumer.  Set up here
+    // for gated_delta_net; the concat path reuses the same two fields.
+    // Cleared at the top of every graph computation, like the q8_1 cache, because it holds
+    // tensor pointers.
+    const ggml_tensor * gdn_gather_node  = nullptr;  // the deferred GET_ROWS node
+    const ggml_tensor * gdn_gather_owner = nullptr;  // the node consuming it (GATED_DELTA_NET or CONCAT)
+
+    // The row indices are saved at the position the GET_ROWS occupied.  Deferring execution lets
+    // galloc reuse the input tensor's addresses for something else in the meantime (which really
+    // happens with the small per-slot compute buffers), so reading them at gdn would be corrupt.
+    int32_t *           gdn_rows_scratch   = nullptr;
+    size_t              gdn_rows_scratch_n = 0;
+    // The tensor the snapshot came from; an identical one is not saved again.  Every SSM layer uses
+    // the same index tensor, so once per graph is enough.  Cleared per graph computation.
+    const ggml_tensor * gdn_rows_src       = nullptr;
+
+    // Called on every consumption; does not forget gdn_rows_src
+    void gdn_gather_clear() {
+        gdn_gather_node  = nullptr;
+        gdn_gather_owner = nullptr;
+    }
+
+    // Called once at the top of a graph computation
+    void gdn_gather_reset_graph() {
+        gdn_gather_clear();
+        gdn_rows_src = nullptr;
+    }
+
+    // Same idea for the fp16 activations of mmvq-p60 (sm_60 single-token matvec), with a few slots so the
+    // producers that write it (fused rms_norm, fused swiglu) do not evict each other. Same lifetime rules.
+    struct p60_x_cache_entry {
+        char *              mem    = nullptr;
+        size_t              cap    = 0;
+        const ggml_tensor * src1   = nullptr; // the tensor the matvecs read, or the one they view
+        const void *        data   = nullptr;
+        cudaStream_t        stream = nullptr;
+        int64_t             nrows  = 0;
+        int64_t             s[2]   = { 0, 0 }; // row stride, K
+    };
+
+    // gated_delta_net input states whose GET_ROWS gather was skipped: the gdn reads cache row ids[seq] directly
+    struct p60_gdn_state_src {
+        const ggml_tensor * gdn  = nullptr;
+        const float *       base = nullptr;
+        const int32_t *     ids  = nullptr;
+        int64_t             row  = 0; // cache row stride in floats
+    };
+    // ssm_conv whose conv-state gather, concat and state-update copies were skipped: one kernel reads the cache row,
+    // writes the updated state rows and runs the conv (see ggml_cuda_p60_conv_state_plan)
+    struct p60_conv_state_src {
+        static constexpr int max_writes = 8;
+        const ggml_tensor * ssm_conv = nullptr;
+        const ggml_tensor * concat   = nullptr;
+        const float *       base     = nullptr; // conv-state cache
+        const int32_t *     ids      = nullptr;
+        int64_t             row      = 0;       // cache row stride in floats
+        const float *       x        = nullptr; // new columns: x[t*xs_t + c*xs_c]
+        int64_t             xs_t     = 0;
+        int64_t             xs_c     = 0;
+        int                 n_writes = 0;
+        float *             wdst[max_writes] = {};
+        int                 wsrc[max_writes] = {}; // first column of conv_input the update copies
+    };
+    p60_conv_state_src p60_conv_state;
+
+    static constexpr int p60_gdn_state_n = 64;
+    p60_gdn_state_src p60_gdn_state[p60_gdn_state_n];
+    int               p60_gdn_state_count = 0;
+
+    static constexpr int p60_x_cache_n = 4;
+    p60_x_cache_entry p60_x_cache[p60_x_cache_n];
+    int               p60_x_cache_next = 0;
+
+    // Forget the key, keep the buffer.  Called at the top of every graph computation.
+    void q8_1_cache_clear() {
+        q8_1_cache_src1   = nullptr;
+        q8_1_cache_data   = nullptr;
+        q8_1_cache_stream = nullptr;
+        q8_1_cache_size   = 0;
+
+        for (p60_x_cache_entry & e : p60_x_cache) {
+            e.src1   = nullptr;
+            e.data   = nullptr;
+            e.stream = nullptr;
+            e.nrows  = 0;
+        }
+
+        p60_gdn_state_count = 0;
+        p60_conv_state      = {};
+    }
+
+    void q8_1_cache_free() {
+        if (q8_1_cache_mem != nullptr) {
+            (void) cudaFree(q8_1_cache_mem);
+            q8_1_cache_mem = nullptr;
+            q8_1_cache_cap = 0;
+        }
+        for (p60_x_cache_entry & e : p60_x_cache) {
+            if (e.mem != nullptr) {
+                (void) cudaFree(e.mem);
+                e.mem = nullptr;
+                e.cap = 0;
+            }
+        }
+        q8_1_cache_clear();
+    }
+
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -1478,6 +1628,26 @@ struct ggml_backend_cuda_context {
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
 
     ~ggml_backend_cuda_context();
+
+    // Their q8_1 activation cache, adopted with their mmvq.cu: per device, grow-only cudaMalloc,
+    // keyed on the src1 node pointer plus everything the quantization depends on. Invalidated at the
+    // start of every graph compute because node pointers are reused across evaluations with new data.
+    const ggml_tensor * mmvq_q8_1_src1[GGML_CUDA_MAX_DEVICES] = { nullptr };
+    const void *        mmvq_q8_1_data[GGML_CUDA_MAX_DEVICES] = { nullptr };
+    ggml_type           mmvq_q8_1_type[GGML_CUDA_MAX_DEVICES];
+    size_t              mmvq_q8_1_need[GGML_CUDA_MAX_DEVICES] = { 0 };
+    void *              mmvq_q8_1_ptr [GGML_CUDA_MAX_DEVICES] = { nullptr };
+    size_t              mmvq_q8_1_cap [GGML_CUDA_MAX_DEVICES] = { 0 };
+    // Incremented on every (re)allocation so a captured graph holding the old pointer is detected.
+    int mmvq_q8_1_epoch = 0;
+
+    void mmvq_q8_1_invalidate() {
+        for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+            mmvq_q8_1_src1[i] = nullptr;
+            mmvq_q8_1_data[i] = nullptr;
+            mmvq_q8_1_type[i] = GGML_TYPE_COUNT;
+        }
+    }
 
     cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
