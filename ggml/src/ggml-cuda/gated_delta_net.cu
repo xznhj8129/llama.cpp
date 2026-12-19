@@ -45,8 +45,13 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
 
 // T: type of q, k and v
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+#define GGML_CUDA_GDN_MIN_BLOCKS 6
+#else
+#define GGML_CUDA_GDN_MIN_BLOCKS 2
+#endif
 template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
-__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, GGML_CUDA_GDN_MIN_BLOCKS)
 gated_delta_net_cuda(const T *     q,
                                      const T *     k,
                                      const T *     v,
@@ -90,6 +95,77 @@ gated_delta_net_cuda(const T *     q,
     const int lane_in_col = lane - col_in_warp * lanes_per_col;  // lane within the column's reduction segment
     const int col = (blockIdx.z * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
 
+    // On Maxwell the rows of one lane are grouped in 4 float chunks so that a lane reads 4 consecutive
+    // rows at once and the 8 lanes of a column read one contiguous 128 byte segment per load.
+    const auto gdn_row = [&](int r) -> int {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+        if constexpr (rows_per_lane % 4 == 0) {
+            return (r / 4) * (lanes_per_col * 4) + lane_in_col * 4 + (r % 4);
+        }
+#endif
+        return r * lanes_per_col + lane_in_col;
+    };
+    const auto gdn_load_row = [&](const T * ptr, float (&out)[rows_per_lane]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+        if constexpr (std::is_same_v<T, float> && (rows_per_lane % 4 == 0)) {
+            if (((uintptr_t) ptr & 15) == 0) {
+#pragma unroll
+                for (int c = 0; c < rows_per_lane / 4; ++c) {
+                    const float4 v = reinterpret_cast<const float4 *>(ptr)[c * lanes_per_col + lane_in_col];
+                    out[4*c + 0] = v.x;
+                    out[4*c + 1] = v.y;
+                    out[4*c + 2] = v.z;
+                    out[4*c + 3] = v.w;
+                }
+                return;
+            }
+        }
+#endif
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            out[r] = ggml_cuda_cast<float>(ptr[gdn_row(r)]);
+        }
+    };
+    const auto gdn_state_load = [&](const float * ptr, float (&out)[rows_per_lane]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+        if constexpr (rows_per_lane % 4 == 0) {
+            if (((uintptr_t) ptr & 15) == 0) {
+#pragma unroll
+                for (int c = 0; c < rows_per_lane / 4; ++c) {
+                    const float4 v = reinterpret_cast<const float4 *>(ptr)[c * lanes_per_col + lane_in_col];
+                    out[4*c + 0] = v.x;
+                    out[4*c + 1] = v.y;
+                    out[4*c + 2] = v.z;
+                    out[4*c + 3] = v.w;
+                }
+                return;
+            }
+        }
+#endif
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            out[r] = ptr[gdn_row(r)];
+        }
+    };
+    const auto gdn_state_store = [&](float * ptr, const float (&in)[rows_per_lane]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+        if constexpr (rows_per_lane % 4 == 0) {
+            if (((uintptr_t) ptr & 15) == 0) {
+#pragma unroll
+                for (int c = 0; c < rows_per_lane / 4; ++c) {
+                    const float4 v = make_float4(in[4*c + 0], in[4*c + 1], in[4*c + 2], in[4*c + 3]);
+                    reinterpret_cast<float4 *>(ptr)[c * lanes_per_col + lane_in_col] = v;
+                }
+                return;
+            }
+        }
+#endif
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            ptr[gdn_row(r)] = in[r];
+        }
+    };
+
     const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
     const uint32_t iq3 = fastdiv(sequence, rq3_magic);
 
@@ -107,11 +183,7 @@ gated_delta_net_cuda(const T *     q,
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 
     ggml_cuda_pdl_sync();
-#pragma unroll
-    for (int r = 0; r < rows_per_lane; r++) {
-        const int i = r * lanes_per_col + lane_in_col;
-        s_shard[r]  = curr_state[i];
-    }
+    gdn_state_load(curr_state, s_shard);
 
     if constexpr (replay) {
         const int     n_r = rep.n_rep[sequence];
@@ -128,13 +200,13 @@ gated_delta_net_cuda(const T *     q,
             float k_reg[rows_per_lane];
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                k_reg[r] = k_t[r * lanes_per_col + lane_in_col];
+                k_reg[r] = k_t[gdn_row(r)];
             }
 
             float g_reg[rows_per_lane];
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                g_reg[r] = expf(KDA ? g_t[r * lanes_per_col + lane_in_col] : g_t[0]);
+                g_reg[r] = expf(KDA ? g_t[gdn_row(r)] : g_t[0]);
             }
 
             // same update as below, without the attention output
@@ -153,10 +225,7 @@ gated_delta_net_cuda(const T *     q,
         }
 
         if (rep.keep) {
-#pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
-            }
+            gdn_state_store(state + col * S_v, s_shard);
         }
     }
 
@@ -171,15 +240,10 @@ gated_delta_net_cuda(const T *     q,
 
         float beta_val = *beta_t;
 
-        // Cache k and q in registers
+        // Cache k in registers; q is loaded after the state update so both do not occupy registers at once.
         float k_reg[rows_per_lane];
-        float q_reg[rows_per_lane];
-#pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i = r * lanes_per_col + lane_in_col;
-            k_reg[r] = ggml_cuda_cast<float>(k_t[i]);
-            q_reg[r] = ggml_cuda_cast<float>(q_t[i]);
-        }
+        gdn_load_row(k_t, k_reg);
+        float scale_q = 1.0f;
 
         [[maybe_unused]] float g_log = 0.0f;
         if constexpr (!KDA) {
@@ -189,13 +253,11 @@ gated_delta_net_cuda(const T *     q,
         if constexpr (prologue) {
             // each step rounds as the op it stands for
             const float scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
-            const float scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
+            scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 k_reg[r]  = scale_k * k_reg[r];
                 k_reg[r] *= rep.qk_scale;
-                q_reg[r]  = scale_q * q_reg[r];
-                q_reg[r] *= rep.qk_scale;
             }
 
             beta_val = 1.0f / (1.0f + expf(-beta_val));
@@ -212,7 +274,7 @@ gated_delta_net_cuda(const T *     q,
                     float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v;
 #pragma unroll
                     for (int r = 0; r < rows_per_lane; r++) {
-                        dk[r * lanes_per_col + lane_in_col] = k_reg[r];
+                        dk[gdn_row(r)] = k_reg[r];
                     }
                 }
                 if (lane_in_col == 0) {
@@ -241,10 +303,22 @@ gated_delta_net_cuda(const T *     q,
 
             // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
-            float attn_partial = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
+            }
+            float q_reg[rows_per_lane];
+            gdn_load_row(q_t, q_reg);
+            if constexpr (prologue) {
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    q_reg[r] = scale_q * q_reg[r];
+                    q_reg[r] *= rep.qk_scale;
+                }
+            }
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
@@ -258,7 +332,7 @@ gated_delta_net_cuda(const T *     q,
             float g_reg[rows_per_lane];
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                g_reg[r] = expf(g_t[r * lanes_per_col + lane_in_col]);
+                g_reg[r] = expf(g_t[gdn_row(r)]);
             }
 
             // kv[col] = sum_i g[i] * S[i][col] * k[i]
@@ -275,10 +349,22 @@ gated_delta_net_cuda(const T *     q,
 
             // fused: S[i][col] = g[i] * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
-            float attn_partial = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 s_shard[r]  = g_reg[r] * s_shard[r] + k_reg[r] * delta_col;
+            }
+            float q_reg[rows_per_lane];
+            gdn_load_row(q_t, q_reg);
+            if constexpr (prologue) {
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    q_reg[r] = scale_q * q_reg[r];
+                    q_reg[r] *= rep.qk_scale;
+                }
+            }
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
@@ -297,11 +383,7 @@ gated_delta_net_cuda(const T *     q,
             const int target_slot = (int) n_tokens - 1 - t;
             if (target_slot >= 0 && target_slot < K) {
                 float * curr_state = state + target_slot * state_slot_stride;
-#pragma unroll
-                for (int r = 0; r < rows_per_lane; r++) {
-                    const int i = r * lanes_per_col + lane_in_col;
-                    curr_state[col * S_v + i] = s_shard[r];
-                }
+                gdn_state_store(curr_state + col * S_v, s_shard);
             }
         }
     }
@@ -310,11 +392,7 @@ gated_delta_net_cuda(const T *     q,
         if (replay && rep.keep) {
             return;
         }
-#pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i          = r * lanes_per_col + lane_in_col;
-            state[col * S_v + i] = s_shard[r];
-        }
+        gdn_state_store(state + col * S_v, s_shard);
     }
 }
 

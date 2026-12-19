@@ -456,6 +456,75 @@ static void dequantize_row_nvfp4_cuda(
     const int nb = k / QK_NVFP4;
     dequantize_block_nvfp4<<<(nb + 7)/8, dim3(32, 8), 0, stream>>>(vx, y, k);
 }
+template <int nthreads, typename dst_t, dequantize_kq_t<dst_t> dequantize_kq>
+static __global__ void dequantize_kq_block_nc(
+        const void * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t ne00, const int64_t ne01,
+        const int64_t ne0203, const uint3 ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03) {
+    const int64_t i00 = (int64_t)blockIdx.x * QK_K;
+    if (i00 >= ne00) {
+        return;
+    }
+    for (int64_t i01 = blockIdx.y; i01 < ne01; i01 += gridDim.y) {
+        for (int64_t i0203 = blockIdx.z; i0203 < ne0203; i0203 += gridDim.z) {
+            const uint2 dm = fast_div_modulo((uint32_t)i0203, ne02);
+            const int64_t i02 = dm.y;
+            const int64_t i03 = dm.x;
+
+            const int64_t ib = i03*s03 + i02*s02 + i01*s01 + i00/QK_K;
+            const int64_t iy = (i0203*ne01 + i01)*ne00 + i00;
+            dequantize_kq(vx, ib, y + iy, threadIdx.x);
+        }
+    }
+}
+
+template <int nthreads, typename dst_t, dequantize_kq_t<dst_t> dequantize_kq>
+static void dequantize_kq_nc_cuda(const void * vx, dst_t * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK_K == 0);
+    const int64_t ne0203 = ne02*ne03;
+    const uint3 ne02_fdv = init_fastdiv_values(ne02);
+    const dim3 num_blocks(ne00 / QK_K, (int)std::min(ne01, (int64_t)65535), (int)std::min(ne0203, (int64_t)65535));
+    dequantize_kq_block_nc<nthreads, dst_t, dequantize_kq><<<num_blocks, nthreads, 0, stream>>>
+        (vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
+}
+
+template <typename dst_t>
+static to_t_nc_cuda_t<dst_t> ggml_get_kq_to_nc_cuda(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q2_K:
+            return dequantize_kq_nc_cuda<64, dst_t, dequantize_q2_K<dst_t>>;
+        case GGML_TYPE_Q3_K:
+            return dequantize_kq_nc_cuda<64, dst_t, dequantize_q3_K<dst_t>>;
+        case GGML_TYPE_Q4_K:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_q4_K<dst_t>>;
+        case GGML_TYPE_Q5_K:
+            return dequantize_kq_nc_cuda<64, dst_t, dequantize_q5_K<dst_t>>;
+        case GGML_TYPE_Q6_K:
+            return dequantize_kq_nc_cuda<64, dst_t, dequantize_q6_K<dst_t>>;
+        case GGML_TYPE_IQ2_XXS:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_iq2_xxs<dst_t>>;
+        case GGML_TYPE_IQ2_XS:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_iq2_xs<dst_t>>;
+        case GGML_TYPE_IQ2_S:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_iq2_s<dst_t>>;
+        case GGML_TYPE_IQ3_XXS:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_iq3_xxs<dst_t>>;
+        case GGML_TYPE_IQ3_S:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_iq3_s<dst_t>>;
+        case GGML_TYPE_IQ1_S:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_iq1_s<dst_t>>;
+        case GGML_TYPE_IQ1_M:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_iq1_m<dst_t>>;
+        case GGML_TYPE_IQ4_XS:
+            return dequantize_kq_nc_cuda<32, dst_t, dequantize_iq4_xs<dst_t>>;
+        default:
+            return nullptr;
+    }
+}
+
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
@@ -756,7 +825,7 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16>;
         default:
-            return nullptr;
+            return ggml_get_kq_to_nc_cuda<half>(type);
     }
 }
 
@@ -787,7 +856,7 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
         case GGML_TYPE_F16:
             return convert_unary_cuda<half, nv_bfloat16>;
         default:
-            return nullptr;
+            return ggml_get_kq_to_nc_cuda<nv_bfloat16>(type);
     }
 }
 
@@ -818,6 +887,6 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16, float>;
         default:
-            return nullptr;
+            return ggml_get_kq_to_nc_cuda<float>(type);
     }
 }

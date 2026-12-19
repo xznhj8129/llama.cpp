@@ -1810,6 +1810,13 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     const int64_t n_tokens = v->ne[2];
     const int64_t n_seqs   = v->ne[3];
 
+    // On Maxwell the fused prologue recomputes the q/k RMS norm and gates in every warp of every CTA.
+    // For prompt batches the separate kernels compute them once per row and leave the gated delta net
+    // kernel with fewer registers; single-token decode keeps the fused launch.
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_PASCAL && n_tokens > 1) {
+        return 0;
+    }
+
     for (int j = 0; j < n; ++j) {
         if (nd[j]->type != GGML_TYPE_F32) {
             return 0;
