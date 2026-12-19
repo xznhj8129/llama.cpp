@@ -688,6 +688,33 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
     return d6 * sumf_d;
 }
 
+// Maxwell (sm_5x) helpers for the one-token shared-staging kernels. Extend the arch check to Pascal when those kernels are tuned there.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
+// Sum of 8 signed bytes from two words: xor 0x80 makes them unsigned, vabsdiff4 against 0 sums them.
+static __device__ __forceinline__ int ggml_cuda_maxwell_sum_signed_bytes8(const int u0, const int u1) {
+    int z = 0, acc;
+    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(acc) : "r"(u0 ^ 0x80808080), "r"(z), "r"(z));
+    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(acc) : "r"(u1 ^ 0x80808080), "r"(z), "r"(acc));
+    return acc - 1024;
+}
+
+// Dot of 4 unsigned weight bytes with 4 signed activation bytes, byte selects only.
+static __device__ __forceinline__ int ggml_cuda_maxwell_vmad4_u8s8(const int v, const int u) {
+    int z = 0, t0, t1;
+    asm("vmad.s32.u32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(t0) : "r"(v), "r"(u), "r"(z));
+    asm("vmad.s32.u32.s32 %0, %1.b1, %2.b1, %3;" : "=r"(t0) : "r"(v), "r"(u), "r"(t0));
+    asm("vmad.s32.u32.s32 %0, %1.b2, %2.b2, %3;" : "=r"(t1) : "r"(v), "r"(u), "r"(z));
+    asm("vmad.s32.u32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(t1) : "r"(v), "r"(u), "r"(t1));
+    return t0 + t1;
+}
+
+static __device__ __forceinline__ float ggml_cuda_maxwell_half_bits_to_float(const uint16_t h) {
+    union { uint16_t u; __half f; } x;
+    x.u = h;
+    return __half2float(x.f);
+}
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
+
 static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
