@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -22,6 +23,22 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
         throw std::runtime_error(format("%s has %u entries, but at least %u are required",
                                         ml.llm_kv(kid).c_str(), n_arr, n_min));
     }
+}
+
+// optional reduced MTP draft vocab: keep output rows [0, N), token ids stay in range because the head is row-major by id
+static int64_t qwen4exp_mtp_draft_vocab(int64_t n_vocab) {
+    const char * env = getenv("LLAMA_QWEN4_DRAFT_VOCAB");
+    if (env == nullptr || env[0] == '\0') {
+        return 0;
+    }
+
+    char * end = nullptr;
+    const long long rows = strtoll(env, &end, 10);
+    if (end == env || *end != '\0' || rows < 0 || rows > n_vocab || (rows > 0 && rows < 10)) {
+        throw std::runtime_error(format("LLAMA_QWEN4_DRAFT_VOCAB=%s must be 0 or in [10, %" PRId64 "]", env, n_vocab));
+    }
+
+    return (int64_t) rows;
 }
 
 void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
@@ -728,7 +745,39 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    ggml_tensor * head = model.output;
+
+    const int64_t n_draft_vocab = qwen4exp_mtp_draft_vocab(head->ne[1]);
+    if (n_draft_vocab > 0 && n_draft_vocab < head->ne[1]) {
+        // without a backend sampler the logits are copied to the host with the full vocab stride
+        bool raw_logits = false;
+        for (uint32_t i = 0; i < ubatch.n_tokens && !raw_logits; ++i) {
+            if (!ubatch.output[i]) {
+                continue;
+            }
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                if (samplers.find(ubatch.seq_id[i][j]) == samplers.end()) {
+                    raw_logits = true;
+                    break;
+                }
+            }
+        }
+
+        if (!raw_logits) {
+            // a prefix view is contiguous and keeps token ids == output row indices
+            head = ggml_view_2d(ctx0, head, head->ne[0], n_draft_vocab, head->nb[1], 0);
+            ggml_format_name(head, "output_draft_vocab");
+
+            static bool logged = false;
+            if (!logged) {
+                LLAMA_LOG_INFO("%s: qwen4exp MTP draft vocab = %" PRId64 " of %" PRId64 " output rows\n",
+                        __func__, n_draft_vocab, model.output->ne[1]);
+                logged = true;
+            }
+        }
+    }
+
+    cur = build_lora_mm(head, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

@@ -688,6 +688,63 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
     return d6 * sumf_d;
 }
 
+// Maxwell (sm_5x) helpers for the one-token shared-staging kernels. Extend the arch check to Pascal when those kernels are tuned there.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
+// Sum of 8 signed bytes from two words: xor 0x80 makes them unsigned, vabsdiff4 against 0 sums them.
+static __device__ __forceinline__ int ggml_cuda_maxwell_sum_signed_bytes8(const int u0, const int u1) {
+    int z = 0, acc;
+    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(acc) : "r"(u0 ^ 0x80808080), "r"(z), "r"(z));
+    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(acc) : "r"(u1 ^ 0x80808080), "r"(z), "r"(acc));
+    return acc - 1024;
+}
+
+// Dot of 4 unsigned weight bytes with 4 signed activation bytes, byte selects only.
+static __device__ __forceinline__ int ggml_cuda_maxwell_vmad4_u8s8(const int v, const int u) {
+    int z = 0, t0, t1;
+    asm("vmad.s32.u32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(t0) : "r"(v), "r"(u), "r"(z));
+    asm("vmad.s32.u32.s32 %0, %1.b1, %2.b1, %3;" : "=r"(t0) : "r"(v), "r"(u), "r"(t0));
+    asm("vmad.s32.u32.s32 %0, %1.b2, %2.b2, %3;" : "=r"(t1) : "r"(v), "r"(u), "r"(z));
+    asm("vmad.s32.u32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(t1) : "r"(v), "r"(u), "r"(t1));
+    return t0 + t1;
+}
+
+static __device__ __forceinline__ float ggml_cuda_maxwell_half_bits_to_float(const uint16_t h) {
+    union { uint16_t u; __half f; } x;
+    x.u = h;
+    return __half2float(x.f);
+}
+
+// Sign-extend two signed bytes to two 16-bit lanes: selector 0x9180 for bytes 0,1 and 0xB3A2 for bytes 2,3.
+static __device__ __forceinline__ int ggml_cuda_maxwell_sx2(const int v, const int sel) {
+    int r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(v), "r"(0), "r"(sel));
+    return r;
+}
+
+// Dot of 4 signed weight bytes with 4 signed activation bytes, accumulated into acc with full-rate XMAD.
+static __device__ __forceinline__ int ggml_cuda_maxwell_dot4_s8(const int v, const int u, int acc) {
+    const int v01 = ggml_cuda_maxwell_sx2(v, 0x9180);
+    const int v23 = ggml_cuda_maxwell_sx2(v, 0xB3A2);
+    const int u01 = ggml_cuda_maxwell_sx2(u, 0x9180);
+    const int u23 = ggml_cuda_maxwell_sx2(u, 0xB3A2);
+    asm("{\n\t"
+        ".reg .s16 v0, v1, u0, u1;\n\t"
+        "mov.b32 {v0, v1}, %1;\n\t"
+        "mov.b32 {u0, u1}, %2;\n\t"
+        "mad.wide.s16 %0, v0, u0, %0;\n\t"
+        "mad.wide.s16 %0, v1, u1, %0;\n\t"
+        "}" : "+r"(acc) : "r"(v01), "r"(u01));
+    asm("{\n\t"
+        ".reg .s16 v0, v1, u0, u1;\n\t"
+        "mov.b32 {v0, v1}, %1;\n\t"
+        "mov.b32 {u0, u1}, %2;\n\t"
+        "mad.wide.s16 %0, v0, u0, %0;\n\t"
+        "mad.wide.s16 %0, v1, u1, %0;\n\t"
+        "}" : "+r"(acc) : "r"(v23), "r"(u23));
+    return acc;
+}
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
+
 static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1430,8 +1487,13 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
+        sumi = ggml_cuda_maxwell_dot4_s8(grid_l, u0, sumi);
+        sumi = ggml_cuda_maxwell_dot4_s8(grid_h, u1, sumi);
+#else
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+#endif
     }
 
     const int ls = aux32 >> 28;
@@ -1473,8 +1535,13 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
+        sumi = ggml_cuda_maxwell_dot4_s8(grid_l, u0, sumi);
+        sumi = ggml_cuda_maxwell_dot4_s8(grid_h, u1, sumi);
+#else
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+#endif
     }
 
     sumi *= 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);

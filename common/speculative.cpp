@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -2934,6 +2935,29 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+struct common_speculative_adaptive_state {
+    double   ema_acc = 0.0; // smoothed accepted draft tokens per draft attempt
+    uint32_t n_obs   = 0;
+    uint32_t n_skip  = 0;
+    bool     skipped = false;
+    bool     pending = false; // a non-empty draft awaits common_speculative_accept()
+};
+
+// adaptive skip: stop drafting when accepted draft tokens per draft attempt no longer pay for the draft forward pass
+static constexpr double   SPEC_ADAPTIVE_SKIP_SCORE    = 0.5;
+static constexpr double   SPEC_ADAPTIVE_RESTORE_SCORE = 0.75;
+static constexpr double   SPEC_ADAPTIVE_ALPHA         = 0.1;
+static constexpr uint32_t SPEC_ADAPTIVE_MIN_OBS       = 32;
+static constexpr uint32_t SPEC_ADAPTIVE_PROBE_SKIPS   = 16;
+
+static bool common_speculative_adaptive_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_SPEC_ADAPTIVE");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2944,7 +2968,49 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    std::vector<common_speculative_adaptive_state> adaptive;
 };
+
+static double common_speculative_adaptive_score(const common_speculative * spec, const common_speculative_adaptive_state & st) {
+    const int32_t n_max = common_speculative_n_max(spec);
+    if (n_max <= 0) {
+        return 0.0;
+    }
+
+    // smoothed accepted draft tokens per draft attempt, empty drafts count as zero
+    return st.ema_acc;
+}
+
+static void common_speculative_adaptive_observe(common_speculative * spec, llama_seq_id seq_id, double n_accepted) {
+    if (!common_speculative_adaptive_enabled() || !spec->synth_probs.empty()) {
+        return;
+    }
+
+    const int32_t n_max = common_speculative_n_max(spec);
+    if (n_max <= 0) {
+        return;
+    }
+
+    auto & st = spec->adaptive[seq_id];
+    st.ema_acc = (1.0 - SPEC_ADAPTIVE_ALPHA) * st.ema_acc + SPEC_ADAPTIVE_ALPHA * n_accepted;
+    st.n_obs += 1;
+
+    const double score = common_speculative_adaptive_score(spec, st);
+    if (!st.skipped) {
+        if (st.n_obs >= SPEC_ADAPTIVE_MIN_OBS && score < SPEC_ADAPTIVE_SKIP_SCORE) {
+            st.skipped = true;
+            st.n_skip  = 0;
+            SPC_INF("seq %d: adaptive speculative skip on (score %.2f < %.2f)\n",
+                    (int) seq_id, score, SPEC_ADAPTIVE_SKIP_SCORE);
+        }
+    } else if (score > SPEC_ADAPTIVE_RESTORE_SCORE) {
+        st.skipped = false;
+        st.n_skip  = 0;
+        SPC_INF("seq %d: adaptive speculative skip off (score %.2f > %.2f)\n",
+                (int) seq_id, score, SPEC_ADAPTIVE_RESTORE_SCORE);
+    }
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
@@ -3546,10 +3612,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .adaptive    = */ std::vector<common_speculative_adaptive_state>(n_seq),
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
+    for (auto & st : result->adaptive) {
+        st.ema_acc = (double) n_max_effective;
+    }
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 
     std::vector<std::string> rates_str;
@@ -3598,6 +3668,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
 
+    auto & st = spec->adaptive[seq_id];
+    st = {};
+    st.ema_acc = (double) common_speculative_n_max(spec); // start optimistic, greedy acceptance never skips
+
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
@@ -3626,15 +3700,36 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
+    std::vector<bool> attempted(dparams.size(), false);
+    const bool adaptive = common_speculative_adaptive_enabled() && spec->synth_probs.empty() && common_speculative_n_max(spec) > 0;
+
     {
         int n_drafting = 0;
 
-        for (auto & dp : dparams) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
-            if (dp.drafting) {
-                n_drafting++;
+            if (!dp.drafting) {
+                continue;
             }
+
+            if (adaptive) {
+                auto & st = spec->adaptive[seq_id];
+                st.pending = false; // a previous draft never reached common_speculative_accept()
+
+                if (st.skipped) {
+                    if (st.n_skip < SPEC_ADAPTIVE_PROBE_SKIPS) {
+                        st.n_skip += 1;
+                        dp.drafting = false;
+                        continue;
+                    }
+                    st.n_skip = 0; // probe once after the skip interval
+                }
+                attempted[seq_id] = true;
+            }
+
+            n_drafting++;
         }
 
         if (n_drafting == 0) {
@@ -3707,9 +3802,30 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+
+    if (adaptive) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            if (!attempted[seq_id]) {
+                continue;
+            }
+
+            if (dparams[seq_id].result->empty()) {
+                // a draft attempt that stopped early (e.g. p_min) yielded nothing
+                common_speculative_adaptive_observe(spec, seq_id, 0.0);
+            } else {
+                spec->adaptive[seq_id].pending = true;
+            }
+        }
+    }
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    auto & st = spec->adaptive[seq_id];
+    if (st.pending) {
+        st.pending = false;
+        common_speculative_adaptive_observe(spec, seq_id, (double) n_accepted);
+    }
+
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     if (impl == nullptr) {
